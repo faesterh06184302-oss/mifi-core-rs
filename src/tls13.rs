@@ -592,6 +592,7 @@ pub struct Tls13Stream {
     write_iv: [u8; 12],
     write_seq: u64,
     splice_flag: Arc<AtomicBool>,
+    write_raw_flag: Arc<AtomicBool>,
     spliced: bool,
     plain: Vec<u8>,
     plain_off: usize,
@@ -609,6 +610,13 @@ impl Tls13Stream {
     /// Shared flag: when set, reads bypass the outer TLS layer (XTLS Vision splice).
     pub fn splice_flag(&self) -> Arc<AtomicBool> {
         self.splice_flag.clone()
+    }
+
+    /// Shared flag: when set, writes bypass the outer TLS layer (XTLS Vision
+    /// uplink splice: after the client's CMD_PADDING_DIRECT frame the server
+    /// reads raw inner-TLS records from the TCP connection).
+    pub fn write_raw_flag(&self) -> Arc<AtomicBool> {
+        self.write_raw_flag.clone()
     }
 
     fn make_record(&mut self, inner_type: u8, content: &[u8]) -> Result<Vec<u8>> {
@@ -748,6 +756,10 @@ impl AsyncRead for Tls13Stream {
 impl AsyncWrite for Tls13Stream {
     fn poll_write(self: Pin<&mut Self>, cx: &mut TaskContext<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
+        if this.write_raw_flag.load(Ordering::Acquire) && this.out_pos >= this.out_pending.len() && this.out_pending.is_empty() {
+            // XTLS Vision uplink splice: raw writes straight to the TCP socket.
+            return Pin::new(&mut this.sock).poll_write(cx, buf);
+        }
         loop {
             if this.out_pos < this.out_pending.len() || !this.out_pending.is_empty() {
                 match poll_drain_out(this, cx) {
@@ -779,6 +791,9 @@ impl AsyncWrite for Tls13Stream {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if this.write_raw_flag.load(Ordering::Acquire) && this.out_pending.is_empty() {
+            return Pin::new(&mut this.sock).poll_flush(cx);
+        }
         match poll_drain_out(this, cx) {
             Poll::Ready(Ok(())) => {
                 this.out_pending.clear();
@@ -793,6 +808,9 @@ impl AsyncWrite for Tls13Stream {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if this.write_raw_flag.load(Ordering::Acquire) && this.out_pending.is_empty() {
+            return Pin::new(&mut this.sock).poll_shutdown(cx);
+        }
         match poll_drain_out(this, cx) {
             Poll::Ready(Ok(())) => {
                 this.out_pending.clear();
@@ -1028,6 +1046,7 @@ pub async fn reality_connect(mut sock: TcpStream, params: &RealityParams) -> Res
         write_iv: c_ap_iv,
         write_seq: 0,
         splice_flag: Arc::new(AtomicBool::new(false)),
+        write_raw_flag: Arc::new(AtomicBool::new(false)),
         spliced: false,
         plain: Vec::new(),
         plain_off: 0,

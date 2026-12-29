@@ -4,7 +4,7 @@ A device-tailored **Rust rewrite** of the proxy core used on the mifi 随身 WiF
 (MDM9607, armv7, 64 MB RAM, 18.7 MB `/data`): a small, mihomo-config-compatible
 subset. Replaces the 23 MB Go `mihomo` binary with a static Rust binary.
 
-> Status: **v0.2**. Implemented:
+> Status: **v0.2.1**. Implemented:
 > - config subset (mihomo YAML: mixed-port / redir-port / external-controller / secret /
 >   dns / proxies / proxy-groups / rules / rule-providers)
 > - rule engine: DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / DOMAIN-WILDCARD / IP-CIDR /
@@ -90,3 +90,14 @@ tests/fixtures  small public mrs sets (MetaCubeX meta-rules-dat) for unit tests
 `cargo test` covers mrs decoding/matching (against real mrs fixtures), classical rule
 sets, TLS 1.3 key schedule (RFC 5869 / RFC 8448 vectors), REALITY session-id AEAD round
 trip, certificate DER parsing, VLESS header and Vision framing (incl. CMD_DIRECT switch).
+
+## Changelog
+- **v0.2.1** — fix XTLS Vision downlink splice race: the outer-TLS raw-read switch
+  (`splice_flag`) is now deferred until the whole `CMD_DIRECT` frame (content + padding)
+  has been parsed. Previously it was flipped while the frame header was seen, so a frame
+  spanning outer TLS records caused the rest of the frame to be read as raw inner-TLS
+  bytes and corrupted the inner stream (observed as concurrent downloads failing with
+  `bad decrypt` / truncated bodies after ~12 KB). Added
+  `downlink_splice_flag_waits_for_whole_direct_frame` regression test. Also adds
+  optional `MIFI_OUTBOUND_BIND=<ip>:0` env var (source-address binding for local tests)
+  and `[relay] copy ended` logging.

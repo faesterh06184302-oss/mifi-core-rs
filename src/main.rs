@@ -19,7 +19,7 @@ use tokio::sync::Mutex;
 
 use config::Config;
 
-const VERSION: &str = "v0.2.0-mifi-rs";
+const VERSION: &str = "v0.2.1-mifi-rs";
 
 /// Any bidirectional byte stream we can splice (TcpStream, TLS, Vision...).
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -407,8 +407,9 @@ async fn dial_vless(st: &Arc<State>, p: &config::Proxy, name: &str, target_host:
     let _ = tcp.set_nodelay(true);
     let tls = tls13::reality_connect(tcp, &vp.reality).await.with_context(|| format!("REALITY handshake to '{name}'"))?;
     let flag = tls.splice_flag();
+    let wflag = tls.write_raw_flag();
     // Prefer the domain for the VLESS target address so the exit node resolves it.
-    let vstream = vless::VlessVisionStream::new(tls, vp.uuid, vp.flow.as_deref(), target_host, target_ip, target_port, flag);
+    let vstream = vless::VlessVisionStream::new(tls, vp.uuid, vp.flow.as_deref(), target_host, target_ip, target_port, flag, wflag);
     Ok(Box::new(vstream) as BoxStream)
 }
 
@@ -504,7 +505,9 @@ async fn handle_socks(mut s: TcpStream, st: Arc<State>) {
             if s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.is_err() {
                 return;
             }
-            let _ = tokio::io::copy_bidirectional(&mut s, &mut out).await;
+            if let Err(e) = tokio::io::copy_bidirectional(&mut s, &mut out).await {
+                eprintln!("[relay] copy ended: {e}");
+            }
         }
         Ok(None) => {
             let _ = s.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]).await;
@@ -555,7 +558,9 @@ async fn handle_redir(s: TcpStream, st: Arc<State>) {
     match route_and_dial(&st, None, Some(ip), dst.port()).await {
         Ok(Some(mut out)) => {
             let mut s = s;
-            let _ = tokio::io::copy_bidirectional(&mut s, &mut out).await;
+            if let Err(e) = tokio::io::copy_bidirectional(&mut s, &mut out).await {
+                eprintln!("[relay] copy ended: {e}");
+            }
         }
         Ok(None) => {}
         Err(e) => eprintln!("[redir] {ip}:{} {}", dst.port(), e),
