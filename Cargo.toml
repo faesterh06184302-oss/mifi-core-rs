@@ -1,6 +1,6 @@
 [package]
 name = "mifi-core"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 description = "Device-tailored Rust rewrite of a mihomo-compatible proxy core (mifi subset)"
 license = "MIT"

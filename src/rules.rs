@@ -16,6 +16,8 @@ pub struct Rule {
 
 #[derive(Debug, Default)]
 pub struct RuleSet {
+    /// Provider behaviour ("domain" / "ipcidr" / "classical"), kept for the API.
+    pub behavior: String,
     pub domains: Vec<String>,
     pub suffixes: Vec<String>,
     pub subonly: Vec<String>,
@@ -32,6 +34,17 @@ impl RuleSet {
     }
 
     /// Approximate heap bytes owned by this set (strings + vec buffers + mrs structures).
+    /// Approximate number of entries for the API /providers/rules display.
+    pub fn rule_count(&self) -> usize {
+        if let Some(d) = &self.mrs_domain {
+            return d.len_entries();
+        }
+        if let Some(c) = &self.mrs_cidr {
+            return c.len();
+        }
+        self.domain_count() + self.cidrs.len()
+    }
+
     pub fn memory_bytes(&self) -> usize {
         fn sv(v: &Vec<String>) -> usize {
             v.iter().map(|x| x.len()).sum::<usize>() + v.capacity() * std::mem::size_of::<String>()
@@ -157,6 +170,7 @@ pub fn in_cidr(ip: Ipv4Addr, base: u32, bits: u8) -> bool {
 
 pub fn load_provider(dir: &Path, name: &str, p: &Provider) -> RuleSet {
     let mut set = RuleSet::default();
+    set.behavior = p.behavior.clone();
     let path = dir.join(&p.path);
     let is_mrs = p.format.eq_ignore_ascii_case("mrs") || p.path.to_ascii_lowercase().ends_with(".mrs");
     if is_mrs {

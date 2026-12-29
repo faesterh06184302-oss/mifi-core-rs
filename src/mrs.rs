@@ -177,6 +177,11 @@ impl DomainSet {
         self.labels.len()
     }
 
+    /// Number of terminal leaves (≈ number of entries in the domain set).
+    pub fn len_entries(&self) -> usize {
+        self.leaves.iter().map(|w| w.count_ones() as usize).sum()
+    }
+
     /// Port of mihomo's `DomainSet.Has`. The internal keys are reversed domain
     /// strings where `+` marks a "this domain and all subdomains" suffix,
     /// `*` matches exactly one label, and `.` is a label separator.

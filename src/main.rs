@@ -81,7 +81,7 @@ fn heap_report(tag: &str) {
     }
 }
 
-const VERSION: &str = "v0.2.2-mifi-rs";
+const VERSION: &str = "v0.2.3-mifi-rs";
 
 /// Any bidirectional byte stream we can splice (TcpStream, TLS, Vision...).
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -825,6 +825,83 @@ fn http_json(status: &str, body: &str) -> String {
     format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
 }
 
+fn hex_nibble(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Percent-decode a URL path segment (names can be Chinese / contain emoji).
+fn pct_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hex_nibble(b[i + 1]), hex_nibble(b[i + 2])) {
+                out.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn node_type_name(t: &str) -> &'static str {
+    match t {
+        "vless" => "Vless",
+        "socks5" => "Socks5",
+        _ => "Unknown",
+    }
+}
+
+fn group_type_name(t: &str) -> &'static str {
+    match t {
+        "select" => "Selector",
+        "url-test" => "URLTest",
+        "fallback" => "Fallback",
+        "load-balance" => "LoadBalance",
+        _ => "Selector",
+    }
+}
+
+/// mihomo-compatible /proxies entry for a node or group (the device WebUI's
+/// cx_clash CGI and app.js expect `type: "Selector"` + `now`/`all` + `history`).
+fn proxy_json(st: &State, name: &str, sel: &HashMap<String, String>) -> Option<serde_json::Value> {
+    match name {
+        "DIRECT" => return Some(serde_json::json!({"name":"DIRECT","type":"Direct","udp":true,"history":[]})),
+        "REJECT" => return Some(serde_json::json!({"name":"REJECT","type":"Reject","udp":false,"history":[]})),
+        _ => {}
+    }
+    if let Some(p) = st.cfg.proxies.iter().find(|p| p.name == name) {
+        return Some(serde_json::json!({
+            "name": p.name,
+            "type": node_type_name(&p.ptype),
+            "udp": false,
+            "history": [],
+            "hidden": false
+        }));
+    }
+    if let Some(g) = st.cfg.proxy_groups.iter().find(|g| g.name == name) {
+        let now = sel.get(&g.name).cloned().unwrap_or_else(|| g.proxies.first().cloned().unwrap_or_default());
+        return Some(serde_json::json!({
+            "name": g.name,
+            "type": group_type_name(&g.gtype),
+            "now": now,
+            "all": g.proxies,
+            "history": [],
+            "hidden": false
+        }));
+    }
+    None
+}
+
 async fn api_handle(mut s: TcpStream, st: Arc<State>) {
     let mut buf = vec![0u8; 65536];
     let n = match tokio::time::timeout(std::time::Duration::from_secs(5), s.read(&mut buf)).await {
@@ -860,24 +937,49 @@ async fn api_handle(mut s: TcpStream, st: Arc<State>) {
             )
         }
         ("GET", "/proxies") => {
-            let mut proxies = serde_json::Map::new();
-            proxies.insert("DIRECT".into(), serde_json::json!({"name":"DIRECT","type":"Direct","udp":true}));
-            proxies.insert("REJECT".into(), serde_json::json!({"name":"REJECT","type":"Reject","udp":false}));
-            for p in &st.cfg.proxies {
-                proxies.insert(
-                    p.name.clone(),
-                    serde_json::json!({"name": p.name, "type": p.ptype, "udp": false}),
-                );
-            }
             let sel = st.selected.lock().await.clone();
+            let mut proxies = serde_json::Map::new();
+            for n in ["DIRECT", "REJECT"] {
+                if let Some(v) = proxy_json(&st, n, &sel) {
+                    proxies.insert(n.into(), v);
+                }
+            }
+            for p in &st.cfg.proxies {
+                if let Some(v) = proxy_json(&st, &p.name, &sel) {
+                    proxies.insert(p.name.clone(), v);
+                }
+            }
             for g in &st.cfg.proxy_groups {
-                let now = sel.get(&g.name).cloned().unwrap_or_else(|| g.proxies.first().cloned().unwrap_or_default());
-                proxies.insert(
-                    g.name.clone(),
-                    serde_json::json!({"name": g.name, "type": g.gtype, "now": now, "all": g.proxies, "udp": false}),
-                );
+                if let Some(v) = proxy_json(&st, &g.name, &sel) {
+                    proxies.insert(g.name.clone(), v);
+                }
             }
             http_json("200 OK", &serde_json::json!({"proxies": proxies}).to_string())
+        }
+        ("GET", "/providers/rules") => {
+            let mut map = serde_json::Map::new();
+            for (name, set) in &st.sets {
+                map.insert(
+                    name.clone(),
+                    serde_json::json!({
+                        "name": name,
+                        "behavior": set.behavior,
+                        "ruleCount": set.rule_count(),
+                        "vehicleType": "",
+                        "updatedAt": 0,
+                        "type": "Rule"
+                    }),
+                );
+            }
+            http_json("200 OK", &serde_json::json!({"providers": map}).to_string())
+        }
+        ("GET", p) if p.starts_with("/proxies/") => {
+            let name = pct_decode(p.trim_start_matches("/proxies/"));
+            let sel = st.selected.lock().await.clone();
+            match proxy_json(&st, &name, &sel) {
+                Some(v) => http_json("200 OK", &v.to_string()),
+                None => http_json("404 Not Found", "{\"message\":\"Resource not found\"}"),
+            }
         }
         ("GET", "/rules") => {
             let arr: Vec<serde_json::Value> = st
@@ -891,16 +993,28 @@ async fn api_handle(mut s: TcpStream, st: Arc<State>) {
         ("GET", "/connections") => http_json("200 OK", "{\"downloadTotal\":0,\"uploadTotal\":0,\"connections\":[]}"),
         ("GET", "/memory") => http_json("200 OK", "{\"inuse\":0,\"oslimit\":0}"),
         ("PUT", p) if p.starts_with("/proxies/") => {
-            let name = p.trim_start_matches("/proxies/").replace("%20", " ");
+            let name = pct_decode(p.trim_start_matches("/proxies/"));
             let body = head.split("\r\n\r\n").nth(1).unwrap_or("");
             let chosen = serde_json::from_str::<serde_json::Value>(body)
                 .ok()
                 .and_then(|v| v.get("name").and_then(|x| x.as_str()).map(|x| x.to_string()));
             match chosen {
-                Some(ch) if st.cfg.proxy_groups.iter().any(|g| g.name == name) => {
-                    st.selected.lock().await.insert(name.clone(), ch);
-                    let _ = s.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
-                    return;
+                Some(ch) => {
+                    let group = st.cfg.proxy_groups.iter().find(|g| g.name == name);
+                    match group {
+                        Some(g) if g.gtype == "select" || g.gtype == "fallback" => {
+                            let in_group = g.proxies.iter().any(|x| x == &ch);
+                            let is_node = st.cfg.proxies.iter().any(|pr| pr.name == ch) || ch == "DIRECT" || ch == "REJECT";
+                            if in_group || is_node {
+                                st.selected.lock().await.insert(name.clone(), ch);
+                                let _ = s.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                                return;
+                            }
+                            http_json("400 Bad Request", "{\"message\":\"proxy not exist\"}")
+                        }
+                        Some(_) => http_json("400 Bad Request", "{\"message\":\"group not selectable\"}"),
+                        None => http_json("404 Not Found", "{\"message\":\"Resource not found\"}"),
+                    }
                 }
                 _ => http_json("400 Bad Request", "{\"message\":\"bad proxy name\"}"),
             }
