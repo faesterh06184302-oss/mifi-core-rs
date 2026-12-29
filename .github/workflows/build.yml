@@ -1,8 +1,13 @@
 name: build
+
 on:
   push:
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: write
+
 jobs:
   host-check:
     runs-on: ubuntu-latest
@@ -10,8 +15,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --release
+      - run: cargo test --release
       - run: ./target/release/mifi-core -v
-      - run: cargo test --release || true
+      - run: ./target/release/mifi-core -t -f examples/config.example.yaml
+
   armv7:
     runs-on: ubuntu-latest
     steps:
@@ -36,3 +43,35 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*
+
+  release-main:
+    needs: [host-check, armv7]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: mifi-core-armv7
+          path: dist
+      - name: Create release for Cargo version (if not yet tagged)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VER=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          TAG="v$VER"
+          echo "version=$VER tag=$TAG"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release $TAG already exists, nothing to do"
+            exit 0
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" dist/* --verify-tag \
+              --title "mifi-core-rs $TAG" \
+              --notes "Automated release for mifi-core-rs $TAG (armv7 static musl binary + SHA256SUMS)."
+          else
+            gh release create "$TAG" dist/* --target "$GITHUB_SHA" \
+              --title "mifi-core-rs $TAG" \
+              --notes "Automated release for mifi-core-rs $TAG (armv7 static musl binary + SHA256SUMS)."
+          fi

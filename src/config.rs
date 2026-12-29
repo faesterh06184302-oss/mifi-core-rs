@@ -37,6 +37,12 @@ pub struct DnsConfig {
     pub fake_ip_range: Option<String>,
     #[serde(default)]
     pub nameserver: Vec<String>,
+    #[serde(rename = "default-nameserver", default)]
+    pub default_nameserver: Vec<String>,
+    #[serde(rename = "proxy-server-nameserver", default)]
+    pub proxy_server_nameserver: Vec<String>,
+    #[serde(rename = "direct-nameserver", default)]
+    pub direct_nameserver: Vec<String>,
     #[serde(rename = "fake-ip-filter", default)]
     pub fake_ip_filter: Vec<String>,
 }

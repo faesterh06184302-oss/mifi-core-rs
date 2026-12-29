@@ -1,21 +1,30 @@
 // mifi-core-rs: device-tailored Rust rewrite of a mihomo-compatible proxy core (subset).
-// v0.1: config subset, fake-ip DNS, SOCKS5 + REDIRECT inbounds, rule engine,
-// DIRECT/SOCKS5 outbounds, minimal external-controller API, VLESS/REALITY pending.
+// v0.2: config subset, fake-ip DNS, SOCKS5 + REDIRECT inbounds, rule engine with
+// mrs rule-providers, DIRECT/SOCKS5/VLESS+REALITY+XTLS Vision outbounds, minimal
+// external-controller API.
 mod config;
+mod mrs;
 mod rules;
+mod tls13;
+mod vless;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Mutex;
 
 use config::Config;
 
-const VERSION: &str = "v0.1.0-mifi-rs";
+const VERSION: &str = "v0.2.0-mifi-rs";
+
+/// Any bidirectional byte stream we can splice (TcpStream, TLS, Vision...).
+pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
+type BoxStream = Box<dyn AsyncStream>;
 
 struct FakeIp {
     start: u32,
@@ -164,29 +173,270 @@ async fn dial_socks5(proxy_host: &str, proxy_port: u16, host: Option<&str>, ip: 
     Ok(s)
 }
 
-async fn dial_outbound(st: &Arc<State>, policy: &str, host: Option<&str>, ip: Option<Ipv4Addr>, port: u16) -> Result<Option<TcpStream>> {
+/// Parsed VLESS + REALITY node parameters.
+struct VlessParams {
+    reality: tls13::RealityParams,
+    uuid: [u8; 16],
+    flow: Option<String>,
+    server: String,
+    port: u16,
+}
+
+fn yaml_str(v: &HashMap<String, serde_yaml::Value>, key: &str) -> Option<String> {
+    v.get(key).and_then(|x| x.as_str()).map(|s| s.to_string())
+}
+
+fn parse_vless(p: &config::Proxy) -> Result<VlessParams> {
+    let server = p.server.clone().filter(|s| !s.is_empty()).ok_or_else(|| anyhow!("vless: missing server"))?;
+    let port = p.port.ok_or_else(|| anyhow!("vless: missing port"))?;
+    let uuid_s = yaml_str(&p.extra, "uuid").ok_or_else(|| anyhow!("vless: missing uuid"))?;
+    let uuid = vless::parse_uuid(uuid_s.trim()).ok_or_else(|| anyhow!("vless: invalid uuid"))?;
+    let flow = yaml_str(&p.extra, "flow");
+    let tls_on = p.extra.get("tls").and_then(|x| x.as_bool()).unwrap_or(true);
+    if !tls_on {
+        bail!("vless without tls is not supported");
+    }
+    let network = yaml_str(&p.extra, "network").unwrap_or_else(|| "tcp".to_string());
+    if network != "tcp" {
+        bail!("vless network '{network}' is not supported (only tcp/vision)");
+    }
+    let sni = yaml_str(&p.extra, "servername").unwrap_or_else(|| server.clone());
+    let ro = p.extra.get("reality-opts").ok_or_else(|| anyhow!("vless: only REALITY (reality-opts) is supported"))?;
+    let pk_s = ro.get("public-key").and_then(|x| x.as_str()).ok_or_else(|| anyhow!("reality-opts: missing public-key"))?;
+    let pk_raw = base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, pk_s.trim())
+        .or_else(|_| base64::Engine::decode(&base64::engine::general_purpose::STANDARD, pk_s.trim()))
+        .context("reality-opts: public-key is not valid base64")?;
+    let public_key: [u8; 32] = pk_raw.as_slice().try_into().map_err(|_| anyhow!("reality-opts: public-key must decode to 32 bytes"))?;
+    let sid_s = ro.get("short-id").and_then(|x| x.as_str()).unwrap_or("");
+    let short_id = decode_hex(sid_s.trim())?;
+    if short_id.len() > 8 {
+        bail!("reality-opts: short-id longer than 8 bytes");
+    }
+    Ok(VlessParams {
+        reality: tls13::RealityParams { sni, public_key, short_id },
+        uuid,
+        flow,
+        server,
+        port,
+    })
+}
+
+fn decode_hex(s: &str) -> Result<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        bail!("invalid hex string (odd length)");
+    }
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(s.len() / 2);
+    for i in (0..s.len()).step_by(2) {
+        let hi = (b[i] as char).to_digit(16).ok_or_else(|| anyhow!("invalid hex digit"))?;
+        let lo = (b[i + 1] as char).to_digit(16).ok_or_else(|| anyhow!("invalid hex digit"))?;
+        out.push((hi * 16 + lo) as u8);
+    }
+    Ok(out)
+}
+
+fn build_dns_a_query(name: &str, id: u16) -> Option<Vec<u8>> {
+    let mut q = Vec::with_capacity(64);
+    q.extend_from_slice(&id.to_be_bytes());
+    q.extend_from_slice(&[0x01, 0x00]);
+    q.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
+    q.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    for label in name.trim_end_matches('.').split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return None;
+        }
+        q.push(label.len() as u8);
+        q.extend_from_slice(label.as_bytes());
+    }
+    q.push(0);
+    q.extend_from_slice(&1u16.to_be_bytes()); // QTYPE A
+    q.extend_from_slice(&1u16.to_be_bytes()); // QCLASS IN
+    Some(q)
+}
+
+fn skip_dns_name(buf: &[u8], mut off: usize) -> Option<usize> {
+    loop {
+        let l = *buf.get(off)?;
+        if l == 0 {
+            return Some(off + 1);
+        }
+        if l & 0xc0 == 0xc0 {
+            return Some(off + 2);
+        }
+        if l & 0xc0 != 0 {
+            return None;
+        }
+        off += 1 + l as usize;
+        if off > buf.len() {
+            return None;
+        }
+    }
+}
+
+/// Parse an A-record response; returns (transaction id, IPv4 addresses).
+fn parse_dns_a(resp: &[u8]) -> Option<(u16, Vec<Ipv4Addr>)> {
+    if resp.len() < 12 {
+        return None;
+    }
+    let id = u16::from_be_bytes([resp[0], resp[1]]);
+    let qd = u16::from_be_bytes([resp[4], resp[5]]) as usize;
+    let an = u16::from_be_bytes([resp[6], resp[7]]) as usize;
+    let mut off = 12usize;
+    for _ in 0..qd {
+        off = skip_dns_name(resp, off)?;
+        off += 4;
+        if off > resp.len() {
+            return None;
+        }
+    }
+    let mut out = Vec::new();
+    for _ in 0..an {
+        off = skip_dns_name(resp, off)?;
+        if off + 10 > resp.len() {
+            return None;
+        }
+        let typ = u16::from_be_bytes([resp[off], resp[off + 1]]);
+        let rdlen = u16::from_be_bytes([resp[off + 8], resp[off + 9]]) as usize;
+        let rdata = off + 10;
+        if rdata + rdlen > resp.len() {
+            return None;
+        }
+        if typ == 1 && rdlen == 4 {
+            out.push(Ipv4Addr::new(resp[rdata], resp[rdata + 1], resp[rdata + 2], resp[rdata + 3]));
+        }
+        off = rdata + rdlen;
+    }
+    Some((id, out))
+}
+
+fn is_fake_ip(ip: Ipv4Addr) -> bool {
+    let u = u32::from(ip);
+    (0xC6120000..=0xC612FFFF).contains(&u) // 198.18.0.0/16
+}
+
+async fn dns_query_a(server: &str, host: &str, id: u16) -> Option<Ipv4Addr> {
+    let server = server.trim();
+    let addr: SocketAddr = if let Ok(sa) = server.parse::<SocketAddr>() {
+        sa
+    } else if let Ok(ip) = server.parse::<IpAddr>() {
+        SocketAddr::new(ip, 53)
+    } else {
+        return None;
+    };
+    let q = build_dns_a_query(host, id)?;
+    let sock = UdpSocket::bind("0.0.0.0:0").await.ok()?;
+    sock.send_to(&q, addr).await.ok()?;
+    let mut buf = vec![0u8; 1024];
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(2500);
+    loop {
+        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remain.is_zero() {
+            return None;
+        }
+        match tokio::time::timeout(remain, sock.recv(&mut buf)).await {
+            Ok(Ok(n)) => {
+                if let Some((rid, ips)) = parse_dns_a(&buf[..n]) {
+                    if rid == id {
+                        return ips.into_iter().find(|ip| !is_fake_ip(*ip));
+                    }
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Resolve the proxy server's real address. Bypasses the local fake-ip DNS by
+/// querying the configured direct/default/proxy nameservers over plain UDP.
+async fn resolve_server_ip(st: &Arc<State>, host: &str) -> Result<IpAddr> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(ip);
+    }
+    let mut servers: Vec<String> = Vec::new();
+    if let Some(d) = &st.cfg.dns {
+        for s in d
+            .proxy_server_nameserver
+            .iter()
+            .chain(d.default_nameserver.iter())
+            .chain(d.direct_nameserver.iter())
+            .chain(d.nameserver.iter())
+        {
+            let h = s.split('#').next().unwrap_or("").trim().trim_start_matches("udp://").to_string();
+            // Skip DoH/DoT URLs: plain UDP only (device cannot reach DoH directly).
+            if h.is_empty() || h.contains("://") || servers.contains(&h) {
+                continue;
+            }
+            servers.push(h);
+        }
+    }
+    for s in ["223.5.5.5", "119.29.29.29"] {
+        if !servers.iter().any(|x| x == s) {
+            servers.push(s.to_string());
+        }
+    }
+    let id: u16 = rand::random();
+    for s in &servers {
+        if let Some(ip) = dns_query_a(s, host, id).await {
+            return Ok(IpAddr::V4(ip));
+        }
+    }
+    // Last resort: system resolver (may be fake-ip on the device; rejected above).
+    if let Ok(mut it) = tokio::net::lookup_host((host, 0)).await {
+        while let Some(a) = it.next() {
+            match a.ip() {
+                IpAddr::V4(v) if is_fake_ip(v) => continue,
+                ip => return Ok(ip),
+            }
+        }
+    }
+    Err(anyhow!("cannot resolve proxy server '{host}' (tried {} nameservers)", servers.len()))
+}
+
+async fn dial_vless(st: &Arc<State>, p: &config::Proxy, name: &str, target_host: Option<&str>, target_ip: Option<Ipv4Addr>, target_port: u16) -> Result<BoxStream> {
+    let vp = parse_vless(p).with_context(|| format!("proxy '{name}'"))?;
+    let sip = resolve_server_ip(st, &vp.server).await.with_context(|| format!("resolve server for '{name}'"))?;
+    let saddr = SocketAddr::new(sip, vp.port);
+    let tcp = match std::env::var("MIFI_OUTBOUND_BIND") {
+        Ok(b) => {
+            let sock = tokio::net::TcpSocket::new_v4()?;
+            sock.bind(b.parse().with_context(|| format!("bad MIFI_OUTBOUND_BIND '{b}'"))?)?;
+            sock.connect(saddr).await.with_context(|| format!("connect '{name}' {}:{}", vp.server, vp.port))?
+        }
+        Err(_) => TcpStream::connect(saddr).await.with_context(|| format!("connect '{name}' {}:{}", vp.server, vp.port))?,
+    };
+    let _ = tcp.set_nodelay(true);
+    let tls = tls13::reality_connect(tcp, &vp.reality).await.with_context(|| format!("REALITY handshake to '{name}'"))?;
+    let flag = tls.splice_flag();
+    // Prefer the domain for the VLESS target address so the exit node resolves it.
+    let vstream = vless::VlessVisionStream::new(tls, vp.uuid, vp.flow.as_deref(), target_host, target_ip, target_port, flag);
+    Ok(Box::new(vstream) as BoxStream)
+}
+
+async fn dial_outbound(st: &Arc<State>, policy: &str, host: Option<&str>, ip: Option<Ipv4Addr>, port: u16) -> Result<Option<BoxStream>> {
     let name = resolve_policy(st, policy).await;
     if name == "REJECT" {
         return Ok(None);
     }
     if name == "DIRECT" {
-        return Ok(Some(dial_direct(host, ip, port).await?));
+        return Ok(Some(Box::new(dial_direct(host, ip, port).await?) as BoxStream));
     }
     if let Some(p) = st.cfg.proxies.iter().find(|p| p.name == name) {
         match p.ptype.as_str() {
             "socks5" => {
                 let srv = p.server.clone().unwrap_or_default();
                 let prt = p.port.unwrap_or(0);
-                return Ok(Some(dial_socks5(&srv, prt, host, ip, port).await?));
+                return Ok(Some(Box::new(dial_socks5(&srv, prt, host, ip, port).await?) as BoxStream));
             }
-            "vless" => return Err(anyhow!("proxy '{name}': vless/REALITY not implemented in v0.1")),
+            "vless" => {
+                return Ok(Some(dial_vless(st, p, &name, host, ip, port).await?));
+            }
             other => return Err(anyhow!("proxy '{name}': protocol {other} not implemented")),
         }
     }
     Err(anyhow!("unknown proxy {name}"))
 }
 
-async fn route_and_dial(st: &Arc<State>, host: Option<String>, ip: Option<Ipv4Addr>, port: u16) -> Result<Option<TcpStream>, anyhow::Error> {
+async fn route_and_dial(st: &Arc<State>, host: Option<String>, ip: Option<Ipv4Addr>, port: u16) -> Result<Option<BoxStream>, anyhow::Error> {
     let domain = match (&host, ip) {
         (Some(h), _) => Some(h.clone()),
         (None, Some(ip)) => st.fake.lock().await.domain_of(ip),
@@ -248,6 +498,7 @@ async fn handle_socks(mut s: TcpStream, st: Arc<State>) {
         return;
     }
     let port = u16::from_be_bytes(pb);
+    let target_desc = host.clone().unwrap_or_else(|| ip.map(|x| x.to_string()).unwrap_or_default());
     match route_and_dial(&st, host, ip, port).await {
         Ok(Some(mut out)) => {
             if s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.is_err() {
@@ -255,7 +506,11 @@ async fn handle_socks(mut s: TcpStream, st: Arc<State>) {
             }
             let _ = tokio::io::copy_bidirectional(&mut s, &mut out).await;
         }
-        _ => {
+        Ok(None) => {
+            let _ = s.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+        }
+        Err(e) => {
+            eprintln!("[socks] {target_desc}:{port} dial failed: {e:#}");
             let _ = s.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]).await;
         }
     }
@@ -364,6 +619,21 @@ async fn upstream_dns(req: &[u8], ns: &Option<String>) -> Option<Vec<u8>> {
     }
 }
 
+fn direct_upstream_ns(d: &config::DnsConfig) -> Option<String> {
+    d.direct_nameserver
+        .iter()
+        .chain(d.default_nameserver.iter())
+        .chain(d.nameserver.iter())
+        .find_map(|s| {
+            let h = s.split('#').next()?.trim();
+            if h.parse::<IpAddr>().is_ok() {
+                Some(h.to_string())
+            } else {
+                None
+            }
+        })
+}
+
 async fn dns_handle(req: &[u8], st: &Arc<State>) -> Option<Vec<u8>> {
     if req.len() < 12 {
         return None;
@@ -382,8 +652,8 @@ async fn dns_handle(req: &[u8], st: &Arc<State>) -> Option<Vec<u8>> {
     let fake_mode = dns.enhanced_mode.as_deref() == Some("fake-ip");
     if fake_mode && qtype == 1 {
         if is_fake_filtered(&qname, &dns.fake_ip_filter) {
-            if let Some(ns) = dns.nameserver.first() {
-                if let Some(resp) = upstream_dns(req, &Some(ns.clone())).await {
+            if let Some(ns) = direct_upstream_ns(&dns) {
+                if let Some(resp) = upstream_dns(req, &Some(ns)).await {
                     return Some(resp);
                 }
             }
@@ -395,8 +665,8 @@ async fn dns_handle(req: &[u8], st: &Arc<State>) -> Option<Vec<u8>> {
     if qtype == 28 {
         return Some(dns_answer(req, qend, None)); // AAAA empty
     }
-    if let Some(ns) = dns.nameserver.first() {
-        if let Some(resp) = upstream_dns(req, &Some(ns.clone())).await {
+    if let Some(ns) = direct_upstream_ns(&dns) {
+        if let Some(resp) = upstream_dns(req, &Some(ns)).await {
             return Some(resp);
         }
     }
@@ -639,15 +909,32 @@ fn main() -> Result<()> {
     }
     let cfg_path = file.unwrap_or_else(|| dir.join("config.yaml"));
     let cfg = rules::load_config(&cfg_path).with_context(|| format!("load {}", cfg_path.display()))?;
-    let sets = rules::load_sets(&cfg, &dir);
+    let (sets, providers_ok, providers_bad) = rules::load_sets(&cfg, &dir);
     let parsed_rules = rules::parse_rules(&cfg);
     eprintln!(
-        "[config] proxies={} groups={} rules={} providers={} (mrs providers are skipped in v0.1)",
+        "[config] proxies={} groups={} rules={} providers={}",
         cfg.proxies.len(),
         cfg.proxy_groups.len(),
         parsed_rules.len(),
         sets.len()
     );
+    let mut vless_ok = 0usize;
+    for p in &cfg.proxies {
+        match p.ptype.as_str() {
+            "vless" => {
+                if let Err(e) = parse_vless(p) {
+                    bail!("proxy '{}': {e:#}", p.name);
+                }
+                vless_ok += 1;
+            }
+            "socks5" => {}
+            other => eprintln!("[config] WARN proxy '{}': type {other} not dialable (kept for API)", p.name),
+        }
+    }
+    if providers_bad > 0 {
+        bail!("{providers_bad} rule provider(s) failed to load ({providers_ok} ok)");
+    }
+    eprintln!("[config] vless/reality nodes validated: {vless_ok}");
     if test_only {
         println!("configuration file {} test is successful (mifi-core-rs {VERSION})", cfg_path.display());
         return Ok(());
@@ -700,7 +987,7 @@ fn main() -> Result<()> {
                 tokio::spawn(async move { dns_tcp(a, st3).await });
             }
         }
-        eprintln!("[mifi-core-rs {VERSION}] sched started (vless/reality 待实现)");
+        eprintln!("[mifi-core-rs {VERSION}] started");
         let _ = tokio::signal::ctrl_c().await;
     });
     Ok(())

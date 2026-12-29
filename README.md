@@ -4,26 +4,46 @@ A device-tailored **Rust rewrite** of the proxy core used on the mifi 随身 WiF
 (MDM9607, armv7, 64 MB RAM, 18.7 MB `/data`): a small, mihomo-config-compatible
 subset. Replaces the 23 MB Go `mihomo` binary with a static Rust binary.
 
-> Status: **v0.1 (early)**. Implemented: config subset (mihomo YAML), rule engine
-> (DOMAIN/DOMAIN-SUFFIX/DOMAIN-KEYWORD/DOMAIN-WILDCARD/IP-CIDR/RULE-SET yaml+text/MATCH),
-> fake-ip DNS (UDP+TCP), SOCKS5 inbound (mixed-port), Linux REDIRECT inbound
-> (SO_ORIGINAL_DST, redir-port), DIRECT and SOCKS5 outbounds, minimal
-> external-controller API (`/version /configs /proxies /rules /connections /memory`,
-> `PUT /proxies/{name}`), CLI `-v -t -d -f`.
-> **Not yet**: VLESS+REALITY+Vision outbound (all subscription nodes are VLESS/REALITY;
-> currently returns a clear error), mrs rule-providers (mihomo binary rule sets;
-> skipped with a warning), proxy-group url-test health checks, TUN/tproxy.
+> Status: **v0.2**. Implemented:
+> - config subset (mihomo YAML: mixed-port / redir-port / external-controller / secret /
+>   dns / proxies / proxy-groups / rules / rule-providers)
+> - rule engine: DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / DOMAIN-WILDCARD / IP-CIDR /
+>   RULE-SET / MATCH, with proxy groups (`select` and simple `url-test` as first-member
+>   fallback) and policy resolution
+> - **mrs rule-providers** (mihomo binary rule sets, zstd + succinct domain trie /
+>   IPv4 range sets; kept compact in memory, ~0.9 MB for the 110k-entry `cn` set),
+>   plus yaml / text providers (domain, ipcidr, classical rule lines)
+> - fake-ip DNS (UDP+TCP, fake-ip-range / fake-ip-filter; filtered names are resolved
+>   via the configured direct/default nameservers using plain UDP, never DoH)
+> - SOCKS5 inbound (mixed-port), Linux REDIRECT inbound (SO_ORIGINAL_DST, redir-port)
+> - outbounds: **VLESS + REALITY + XTLS Vision** (pure-Rust TLS 1.3 client with
+>   X25519MLKEM768 hybrid key share, REALITY session-id auth + certificate HMAC
+>   verification, Vision framing with server-side splice switching), DIRECT, SOCKS5.
+>   Plain VLESS without flow is supported too (no Vision framing).
+> - minimal external-controller API (`/version /configs /proxies /rules /connections
+>   /memory`, `PUT /proxies/{name}`) — enough for the device WebUI and guard probe
+> - CLI `-v -t -d -f`
+>
+> **Not implemented**: raw VLESS without TLS, other transports (ws/grpc/http), non-REALITY
+> TLS outbounds, other proxy protocols (shadowsocks/vmess/trojan/hysteria), proxy-group
+> active health checks (`url-test` just uses the first member + manual `PUT /proxies`),
+> TUN/tproxy inbounds, UDP relay inside VLESS, DNS-over-proxy (`nameserver: ip#group`
+> and `nameserver-policy` are ignored; direct UDP nameservers are used for real lookups).
 
 ## Build
 
 Local (x86_64 check):
 ```sh
 cargo build --release
+cargo test
 ./target/release/mifi-core -v
+./target/release/mifi-core -t -d <config dir> -f <config dir>/config.yaml
 ```
 
 armv7 static (musl), same target as the device — done by GitHub Actions on push/tags
-(`.github/workflows/build.yml`), artifact `mifi-core-armv7` + release asset.
+(`.github/workflows/build.yml`): artifact `mifi-core-armv7` and, when `Cargo.toml`'s
+version is new on `main` (or on a `v*` tag), a GitHub Release with
+`dist/mifi-core-armv7-linux-musleabihf` + `dist/SHA256SUMS`.
 
 Manually:
 ```sh
@@ -41,11 +61,32 @@ mifi-core -t -d /data/clash.d -f /data/clash.d/config.yaml
 mifi-core -d /data/clash.d -f /data/clash.d/config.yaml
 ```
 Same ports as mihomo: mixed 7890, redir 7891, fake-ip DNS 1053, API 9090.
-Existing `/data/clash-ctl`, `/data/clash-tproxy.sh` and the WebUI `cx_clash` CGI work unchanged.
+Existing `/data/clash-ctl`, `/data/clash-tproxy.sh` (REDIRECT web ports + DNS redirect)
+and the WebUI `cx_clash` CGI work unchanged. The guard's `GET /version` with
+`Authorization: Bearer <secret>` is answered.
+
+Notes for the 64 MB device:
+- mrs domain sets are queried directly from the compact succinct trie (no expansion
+  into hundreds of thousands of strings); the `cn` set is ~0.9 MB in memory.
+- DNS lookups for the proxy node itself bypass the fake-ip DNS: the node domain is
+  resolved by plain UDP against `proxy-server-nameserver` / `default-nameserver` /
+  `direct-nameserver` (fallback 223.5.5.5, 119.29.29.29), rejecting 198.18.0.0/16
+  answers from a local fake-ip DNS.
+- Outbound TLS reads exactly one record at a time so XTLS Vision's switch to raw
+  downlink records never over-reads.
 
 ## Layout
 ```
 src/config.rs   mihomo YAML subset structures
-src/rules.rs    rule parsing/evaluation + rule-providers (yaml/text)
+src/rules.rs    rule parsing/evaluation + rule-providers (mrs / yaml / text)
+src/mrs.rs      mrs decoder: zstd + succinct domain trie / IPv4 range set
+src/tls13.rs    minimal TLS 1.3 client + XTLS REALITY client auth (X25519MLKEM768)
+src/vless.rs    VLESS request header + XTLS Vision framing stream
 src/main.rs     DNS fake-ip, SOCKS5/REDIRECT inbounds, dialers, REST API, CLI
+tests/fixtures  small public mrs sets (MetaCubeX meta-rules-dat) for unit tests
 ```
+
+## Tests
+`cargo test` covers mrs decoding/matching (against real mrs fixtures), classical rule
+sets, TLS 1.3 key schedule (RFC 5869 / RFC 8448 vectors), REALITY session-id AEAD round
+trip, certificate DER parsing, VLESS header and Vision framing (incl. CMD_DIRECT switch).
