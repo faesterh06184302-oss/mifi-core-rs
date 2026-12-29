@@ -722,17 +722,18 @@ impl AsyncRead for Tls13Stream {
                 }
             }
             let hdr = this.hdr;
-            let body = std::mem::take(&mut this.rec_buf);
-            this.hdr_filled = 0;
-            this.rec_len = 0;
-            this.rec_filled = 0;
-            this.rec_buf = Vec::new();
             let nonce = nonce_xor(&this.read_iv, this.read_seq);
             this.read_seq = this.read_seq.wrapping_add(1);
-            let pt = match this.read_key.open(&nonce, &hdr, &body) {
+            // Decrypt in place from rec_buf and keep its capacity for the next
+            // record (previously a fresh ~16 KB Vec was allocated per record).
+            let pt = match this.read_key.open(&nonce, &hdr, &this.rec_buf) {
                 Ok(p) => p,
                 Err(e) => return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, format!("TLS decrypt: {e:#}")))),
             };
+            this.hdr_filled = 0;
+            this.rec_len = 0;
+            this.rec_filled = 0;
+            this.rec_buf.clear();
             let (inner_type, content) = match strip_inner(&pt) {
                 Ok(v) => v,
                 Err(e) => return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, format!("{e:#}")))),

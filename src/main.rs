@@ -81,7 +81,7 @@ fn heap_report(tag: &str) {
     }
 }
 
-const VERSION: &str = "v0.2.3-mifi-rs";
+const VERSION: &str = "v0.2.4-mifi-rs";
 
 /// Any bidirectional byte stream we can splice (TcpStream, TLS, Vision...).
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -92,8 +92,10 @@ struct FakeIp {
     start: u32,
     end: u32,
     next: u32,
-    by_ip: HashMap<Ipv4Addr, String>,
-    by_domain: HashMap<String, Ipv4Addr>,
+    // One shared Arc<str> per domain, referenced from both maps (halves the
+    // string memory compared with two String copies per mapping).
+    by_ip: HashMap<Ipv4Addr, Arc<str>>,
+    by_domain: HashMap<Arc<str>, Ipv4Addr>,
 }
 
 impl FakeIp {
@@ -104,27 +106,35 @@ impl FakeIp {
         let end = (base & mask) | (!mask);
         FakeIp { start, end, next: start, by_ip: HashMap::new(), by_domain: HashMap::new() }
     }
-    /// Cap on remembered fake-ip mappings. The pool can theoretically hold
-    /// 64k+ addresses; long-running devices resolve many unique domains, so
-    /// bound the two maps (clear on overflow) to keep RSS flat.
-    const MAX_ENTRIES: usize = 4096;
+    /// Cap on remembered fake-ip mappings. On overflow evict one arbitrary
+    /// old entry (instead of clearing everything, which would strand every
+    /// client that still has a cached fake IP).
+    const MAX_ENTRIES: usize = 2048;
     fn alloc(&mut self, domain: &str) -> Ipv4Addr {
-        let key = domain.to_ascii_lowercase();
-        if let Some(ip) = self.by_domain.get(&key) {
+        let lower = domain.to_ascii_lowercase();
+        if let Some(ip) = self.by_domain.get(lower.as_str()) {
             return *ip;
         }
         if self.by_domain.len() >= Self::MAX_ENTRIES {
-            self.by_ip.clear();
-            self.by_domain.clear();
+            if let Some((k, _)) = self.by_domain.iter().next() {
+                let k: Arc<str> = k.clone();
+                if let Some(old_ip) = self.by_domain.remove(&k) {
+                    self.by_ip.remove(&old_ip);
+                }
+            }
         }
         let ip = Ipv4Addr::from(self.next);
         self.next = if self.next >= self.end { self.start } else { self.next + 1 };
+        let key: Arc<str> = Arc::from(lower);
         self.by_ip.insert(ip, key.clone());
         self.by_domain.insert(key, ip);
         ip
     }
     fn domain_of(&self, ip: Ipv4Addr) -> Option<String> {
-        self.by_ip.get(&ip).cloned()
+        self.by_ip.get(&ip).map(|s| s.to_string())
+    }
+    fn len(&self) -> usize {
+        self.by_domain.len()
     }
 }
 
@@ -991,7 +1001,19 @@ async fn api_handle(mut s: TcpStream, st: Arc<State>) {
             http_json("200 OK", &serde_json::json!({"rules": arr}).to_string())
         }
         ("GET", "/connections") => http_json("200 OK", "{\"downloadTotal\":0,\"uploadTotal\":0,\"connections\":[]}"),
-        ("GET", "/memory") => http_json("200 OK", "{\"inuse\":0,\"oslimit\":0}"),
+        ("GET", "/memory") => {
+            let fake = st.fake.lock().await.len();
+            http_json(
+                "200 OK",
+                &serde_json::json!({
+                    "inuse": HEAP_CUR.load(AtomicOrd::Relaxed),
+                    "oslimit": 0,
+                    "peak": HEAP_PEAK.load(AtomicOrd::Relaxed),
+                    "fakeEntries": fake,
+                })
+                .to_string(),
+            )
+        }
         ("PUT", p) if p.starts_with("/proxies/") => {
             let name = pct_decode(p.trim_start_matches("/proxies/"));
             let body = head.split("\r\n\r\n").nth(1).unwrap_or("");

@@ -432,7 +432,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for VlessVisionStream<S> {
                 }
                 St::Content(rem) => {
                     let take = rem.min(8192);
-                    let mut b = vec![0u8; take];
+                    let mut b = [0u8; 8192];
                     match poll_read_some(&mut this.inner, cx, &mut b[..take]) {
                         Poll::Ready(Ok(n)) => {
                             this.out_queue.extend_from_slice(&b[..n]);
@@ -453,7 +453,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for VlessVisionStream<S> {
                 }
                 St::Padding(rem) => {
                     let take = rem.min(4096);
-                    let mut b = vec![0u8; take];
+                    let mut b = [0u8; 4096];
                     match poll_read_some(&mut this.inner, cx, &mut b[..take]) {
                         Poll::Ready(Ok(n)) => {
                             let left = rem - n;
@@ -499,13 +499,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VlessVisionStream<S> {
             if !this.vision {
                 // Plain VLESS: request header on the first write, then raw bytes.
                 let take = buf.len().min(MAX_FRAME_CONTENT);
-                let mut out = Vec::with_capacity(take + this.vless_header.len());
+                this.pending.clear();
                 if !this.header_sent {
-                    out.extend_from_slice(&this.vless_header);
+                    this.pending.extend_from_slice(&this.vless_header);
                     this.header_sent = true;
                 }
-                out.extend_from_slice(&buf[..take]);
-                this.pending = out;
+                this.pending.extend_from_slice(&buf[..take]);
                 this.pending_off = 0;
                 this.pending_accepted = take;
                 continue;
@@ -518,9 +517,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VlessVisionStream<S> {
             let take = buf.len().min(MAX_FRAME_CONTENT);
             let chunk = &buf[..take];
             let boundary = this.scan.scan(chunk);
-            let mut out = Vec::with_capacity(take + 64 + this.vless_header.len());
+            // Reuse the pending buffer's capacity (avoids a fresh ~16 KB
+            // allocation per write, which on musl keeps raising the heap).
+            this.pending.clear();
             if !this.header_sent {
-                out.extend_from_slice(&this.vless_header);
+                this.pending.extend_from_slice(&this.vless_header);
                 this.header_sent = true;
             }
             let mut switch_at: Option<usize> = None;
@@ -528,29 +529,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VlessVisionStream<S> {
                 Some(k) => {
                     let head = &chunk[..k];
                     if !this.first_frame_sent {
-                        out.extend_from_slice(&this.uuid);
+                        this.pending.extend_from_slice(&this.uuid);
                         let pad = (rand::random::<u8>() as u16) + 1;
-                        encode_frame(CMD_DIRECT, head, pad, &mut out);
+                        encode_frame(CMD_DIRECT, head, pad, &mut this.pending);
                         this.first_frame_sent = true;
                     } else {
-                        encode_frame(CMD_DIRECT, head, 0, &mut out);
+                        encode_frame(CMD_DIRECT, head, 0, &mut this.pending);
                     }
-                    switch_at = Some(out.len());
-                    out.extend_from_slice(&chunk[k..]); // raw tail, after the switch
+                    switch_at = Some(this.pending.len());
+                    this.pending.extend_from_slice(&chunk[k..]); // raw tail, after the switch
                     this.uplink_raw = true;
                 }
                 None => {
                     if !this.first_frame_sent {
-                        out.extend_from_slice(&this.uuid);
+                        this.pending.extend_from_slice(&this.uuid);
                         let pad = (rand::random::<u8>() as u16) + 1;
-                        encode_frame(CMD_CONTINUE, chunk, pad, &mut out);
+                        encode_frame(CMD_CONTINUE, chunk, pad, &mut this.pending);
                         this.first_frame_sent = true;
                     } else {
-                        encode_frame(CMD_CONTINUE, chunk, 0, &mut out);
+                        encode_frame(CMD_CONTINUE, chunk, 0, &mut this.pending);
                     }
                 }
             }
-            this.pending = out;
             this.pending_off = 0;
             this.pending_accepted = take;
             this.pending_switch_at = switch_at;
