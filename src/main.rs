@@ -1,0 +1,707 @@
+// mifi-core-rs: device-tailored Rust rewrite of a mihomo-compatible proxy core (subset).
+// v0.1: config subset, fake-ip DNS, SOCKS5 + REDIRECT inbounds, rule engine,
+// DIRECT/SOCKS5 outbounds, minimal external-controller API, VLESS/REALITY pending.
+mod config;
+mod rules;
+
+use anyhow::{anyhow, Context, Result};
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::Mutex;
+
+use config::Config;
+
+const VERSION: &str = "v0.1.0-mifi-rs";
+
+struct FakeIp {
+    start: u32,
+    end: u32,
+    next: u32,
+    by_ip: HashMap<Ipv4Addr, String>,
+    by_domain: HashMap<String, Ipv4Addr>,
+}
+
+impl FakeIp {
+    fn new(range: &str) -> Self {
+        let (base, bits) = rules::parse_cidr(range).unwrap_or((0xC6120001, 16));
+        let mask = if bits >= 32 { u32::MAX } else { !((1u32 << (32 - bits)) - 1) };
+        let start = (base & mask).wrapping_add(2);
+        let end = (base & mask) | (!mask);
+        FakeIp { start, end, next: start, by_ip: HashMap::new(), by_domain: HashMap::new() }
+    }
+    fn alloc(&mut self, domain: &str) -> Ipv4Addr {
+        let key = domain.to_ascii_lowercase();
+        if let Some(ip) = self.by_domain.get(&key) {
+            return *ip;
+        }
+        let ip = Ipv4Addr::from(self.next);
+        self.next = if self.next >= self.end { self.start } else { self.next + 1 };
+        self.by_ip.insert(ip, key.clone());
+        self.by_domain.insert(key, ip);
+        ip
+    }
+    fn domain_of(&self, ip: Ipv4Addr) -> Option<String> {
+        self.by_ip.get(&ip).cloned()
+    }
+}
+
+struct State {
+    cfg: Config,
+    #[allow(dead_code)]
+    dir: PathBuf,
+    selected: Mutex<HashMap<String, String>>,
+    fake: Mutex<FakeIp>,
+    rules: Vec<rules::Rule>,
+    sets: HashMap<String, rules::RuleSet>,
+}
+
+fn is_fake_filtered(d: &str, pats: &[String]) -> bool {
+    let d = d.to_ascii_lowercase();
+    for p in pats {
+        let p = p.to_ascii_lowercase();
+        let pat = p.trim_start_matches("+.").trim_start_matches('.');
+        if pat.contains('*') || pat.contains('?') {
+            if rules::wildcard_match(pat, &d) {
+                return true;
+            }
+        }
+        if let Some(rest) = p.strip_prefix("+.") {
+            if d == rest || d.ends_with(&format!(".{rest}")) {
+                return true;
+            }
+        } else if d == pat {
+            return true;
+        }
+    }
+    false
+}
+
+async fn resolve_policy(st: &Arc<State>, policy: &str) -> String {
+    let mut name = policy.to_string();
+    for _ in 0..10 {
+        let g = st.cfg.proxy_groups.iter().find(|g| g.name == name);
+        let Some(g) = g else { break };
+        let sel = st.selected.lock().await.get(&name).cloned();
+        let chosen = if let Some(s) = sel {
+            if s == name { break; }
+            s
+        } else if let Some(first) = g.proxies.first() {
+            first.clone()
+        } else {
+            "REJECT".to_string()
+        };
+        name = chosen;
+    }
+    name
+}
+
+async fn dial_direct(host: Option<&str>, ip: Option<Ipv4Addr>, port: u16) -> Result<TcpStream> {
+    let addr = if let Some(ip) = ip {
+        SocketAddr::new(IpAddr::V4(ip), port)
+    } else if let Some(h) = host {
+        let mut it = tokio::net::lookup_host((h, port)).await?.filter(|a| a.is_ipv4());
+        it.next().ok_or_else(|| anyhow!("no ipv4 for {h}"))?
+    } else {
+        return Err(anyhow!("no target"));
+    };
+    TcpStream::connect(addr).await.context("direct connect")
+}
+
+async fn dial_socks5(proxy_host: &str, proxy_port: u16, host: Option<&str>, ip: Option<Ipv4Addr>, port: u16) -> Result<TcpStream> {
+    let mut s = TcpStream::connect((proxy_host, proxy_port)).await.context("socks5 connect")?;
+    s.write_all(&[5, 1, 0]).await?;
+    let mut r = [0u8; 2];
+    s.read_exact(&mut r).await?;
+    if r != [5, 0] {
+        return Err(anyhow!("socks5 auth rejected"));
+    }
+    let mut req = vec![5u8, 1, 0];
+    if let Some(h) = host {
+        let b = h.as_bytes();
+        if b.len() > 255 {
+            return Err(anyhow!("host too long"));
+        }
+        req.push(3);
+        req.push(b.len() as u8);
+        req.extend_from_slice(b);
+    } else if let Some(ip) = ip {
+        req.push(1);
+        req.extend_from_slice(&ip.octets());
+    } else {
+        return Err(anyhow!("no target"));
+    }
+    req.extend_from_slice(&port.to_be_bytes());
+    s.write_all(&req).await?;
+    let mut hdr = [0u8; 4];
+    s.read_exact(&mut hdr).await?;
+    if hdr[0] != 5 {
+        return Err(anyhow!("bad socks5 reply"));
+    }
+    match hdr[3] {
+        1 => {
+            let mut a = [0u8; 6];
+            s.read_exact(&mut a).await?;
+        }
+        3 => {
+            let mut l = [0u8; 1];
+            s.read_exact(&mut l).await?;
+            let mut t = vec![0u8; l[0] as usize + 2];
+            s.read_exact(&mut t).await?;
+        }
+        4 => {
+            let mut a = [0u8; 18];
+            s.read_exact(&mut a).await?;
+        }
+        _ => {}
+    }
+    if hdr[1] != 0 {
+        return Err(anyhow!("socks5 connect failed code {}", hdr[1]));
+    }
+    Ok(s)
+}
+
+async fn dial_outbound(st: &Arc<State>, policy: &str, host: Option<&str>, ip: Option<Ipv4Addr>, port: u16) -> Result<Option<TcpStream>> {
+    let name = resolve_policy(st, policy).await;
+    if name == "REJECT" {
+        return Ok(None);
+    }
+    if name == "DIRECT" {
+        return Ok(Some(dial_direct(host, ip, port).await?));
+    }
+    if let Some(p) = st.cfg.proxies.iter().find(|p| p.name == name) {
+        match p.ptype.as_str() {
+            "socks5" => {
+                let srv = p.server.clone().unwrap_or_default();
+                let prt = p.port.unwrap_or(0);
+                return Ok(Some(dial_socks5(&srv, prt, host, ip, port).await?));
+            }
+            "vless" => return Err(anyhow!("proxy '{name}': vless/REALITY not implemented in v0.1")),
+            other => return Err(anyhow!("proxy '{name}': protocol {other} not implemented")),
+        }
+    }
+    Err(anyhow!("unknown proxy {name}"))
+}
+
+async fn route_and_dial(st: &Arc<State>, host: Option<String>, ip: Option<Ipv4Addr>, port: u16) -> Result<Option<TcpStream>, anyhow::Error> {
+    let domain = match (&host, ip) {
+        (Some(h), _) => Some(h.clone()),
+        (None, Some(ip)) => st.fake.lock().await.domain_of(ip),
+        _ => None,
+    };
+    let policy = rules::evaluate(&st.rules, &st.sets, domain.as_deref(), ip);
+    eprintln!("[route] {}:{} -> rule policy {policy} (domain={:?})", host.clone().unwrap_or_else(|| ip.map(|x| x.to_string()).unwrap_or_default()), port, domain);
+    dial_outbound(st, &policy, domain.as_deref().or(host.as_deref()), ip, port).await
+}
+
+async fn read_target(s: &mut TcpStream, atyp: u8) -> Result<(Option<String>, Option<Ipv4Addr>)> {
+    match atyp {
+        1 => {
+            let mut b = [0u8; 4];
+            s.read_exact(&mut b).await?;
+            Ok((None, Some(Ipv4Addr::new(b[0], b[1], b[2], b[3]))))
+        }
+        3 => {
+            let mut l = [0u8; 1];
+            s.read_exact(&mut l).await?;
+            let mut d = vec![0u8; l[0] as usize];
+            s.read_exact(&mut d).await?;
+            Ok((Some(String::from_utf8_lossy(&d).into_owned()), None))
+        }
+        4 => {
+            let mut b = [0u8; 16];
+            s.read_exact(&mut b).await?;
+            Ok((None, None))
+        }
+        _ => Err(anyhow!("bad atyp")),
+    }
+}
+
+async fn handle_socks(mut s: TcpStream, st: Arc<State>) {
+    let mut g = [0u8; 2];
+    if s.read_exact(&mut g).await.is_err() || g[0] != 5 {
+        return;
+    }
+    let mut methods = vec![0u8; g[1] as usize];
+    if s.read_exact(&mut methods).await.is_err() {
+        return;
+    }
+    if s.write_all(&[5, 0]).await.is_err() {
+        return;
+    }
+    let mut h = [0u8; 4];
+    if s.read_exact(&mut h).await.is_err() {
+        return;
+    }
+    if h[0] != 5 || h[1] != 1 {
+        return;
+    }
+    let (host, ip) = match read_target(&mut s, h[3]).await {
+        Ok(v) => v,
+        Err(_) => return,
+    };
+    let mut pb = [0u8; 2];
+    if s.read_exact(&mut pb).await.is_err() {
+        return;
+    }
+    let port = u16::from_be_bytes(pb);
+    match route_and_dial(&st, host, ip, port).await {
+        Ok(Some(mut out)) => {
+            if s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.is_err() {
+                return;
+            }
+            let _ = tokio::io::copy_bidirectional(&mut s, &mut out).await;
+        }
+        _ => {
+            let _ = s.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn original_dst(s: &TcpStream) -> Result<SocketAddr> {
+    use std::os::unix::io::AsRawFd;
+    let fd = s.as_raw_fd();
+    unsafe {
+        let mut addr: libc::sockaddr_in = std::mem::zeroed();
+        let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        let r = libc::getsockopt(
+            fd,
+            libc::SOL_IP,
+            libc::SO_ORIGINAL_DST,
+            &mut addr as *mut _ as *mut libc::c_void,
+            &mut len,
+        );
+        if r != 0 {
+            return Err(anyhow!("getsockopt SO_ORIGINAL_DST failed"));
+        }
+        let ip = Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr));
+        let port = u16::from_be(addr.sin_port);
+        Ok(SocketAddr::new(IpAddr::V4(ip), port))
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn handle_redir(s: TcpStream, st: Arc<State>) {
+    let dst = match original_dst(&s) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("[redir] {e}");
+            return;
+        }
+    };
+    let ip = match dst.ip() {
+        IpAddr::V4(v) => v,
+        _ => return,
+    };
+    match route_and_dial(&st, None, Some(ip), dst.port()).await {
+        Ok(Some(mut out)) => {
+            let mut s = s;
+            let _ = tokio::io::copy_bidirectional(&mut s, &mut out).await;
+        }
+        Ok(None) => {}
+        Err(e) => eprintln!("[redir] {ip}:{} {}", dst.port(), e),
+    }
+}
+
+fn parse_qname(buf: &[u8], mut off: usize) -> Option<(String, usize)> {
+    let mut labels = Vec::new();
+    loop {
+        if off >= buf.len() {
+            return None;
+        }
+        let l = buf[off] as usize;
+        off += 1;
+        if l == 0 {
+            break;
+        }
+        if l > 63 || off + l > buf.len() {
+            return None;
+        }
+        labels.push(String::from_utf8_lossy(&buf[off..off + l]).into_owned());
+        off += l;
+    }
+    Some((labels.join("."), off))
+}
+
+fn dns_answer(req: &[u8], qend: usize, ip: Option<Ipv4Addr>) -> Vec<u8> {
+    let mut r = Vec::with_capacity(64 + qend);
+    r.extend_from_slice(&req[..2]); // id
+    r.extend_from_slice(&[0x81, 0x80]);
+    r.extend_from_slice(&req[4..6]); // qdcount
+    match ip {
+        Some(ip) => {
+            r.extend_from_slice(&[0, 1]);
+            r.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+            r.extend_from_slice(&req[12..qend]);
+            r.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 2, 0, 4]);
+            r.extend_from_slice(&ip.octets());
+        }
+        None => {
+            r.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+            r.extend_from_slice(&req[12..qend]);
+        }
+    }
+    r
+}
+
+async fn upstream_dns(req: &[u8], ns: &Option<String>) -> Option<Vec<u8>> {
+    let n = ns.as_ref()?;
+    let host = n.split('#').next()?.trim();
+    let ip: Ipv4Addr = host.parse().ok()?;
+    let sock = UdpSocket::bind("0.0.0.0:0").await.ok()?;
+    sock.send_to(req, (IpAddr::V4(ip), 53)).await.ok()?;
+    let mut buf = vec![0u8; 2048];
+    match tokio::time::timeout(std::time::Duration::from_secs(3), sock.recv(&mut buf)).await {
+        Ok(Ok(n)) => {
+            buf.truncate(n);
+            Some(buf)
+        }
+        _ => None,
+    }
+}
+
+async fn dns_handle(req: &[u8], st: &Arc<State>) -> Option<Vec<u8>> {
+    if req.len() < 12 {
+        return None;
+    }
+    let qd = u16::from_be_bytes([req[4], req[5]]);
+    if qd != 1 {
+        return Some(dns_answer(req, 12, None));
+    }
+    let (qname, qend) = parse_qname(req, 12)?;
+    if qend + 4 > req.len() {
+        return None;
+    }
+    let qtype = u16::from_be_bytes([req[qend], req[qend + 1]]);
+    let qend = qend + 4;
+    let dns = st.cfg.dns.clone().unwrap_or_default();
+    let fake_mode = dns.enhanced_mode.as_deref() == Some("fake-ip");
+    if fake_mode && qtype == 1 {
+        if is_fake_filtered(&qname, &dns.fake_ip_filter) {
+            if let Some(ns) = dns.nameserver.first() {
+                if let Some(resp) = upstream_dns(req, &Some(ns.clone())).await {
+                    return Some(resp);
+                }
+            }
+            return Some(dns_answer(req, qend, None));
+        }
+        let ip = st.fake.lock().await.alloc(&qname);
+        return Some(dns_answer(req, qend, Some(ip)));
+    }
+    if qtype == 28 {
+        return Some(dns_answer(req, qend, None)); // AAAA empty
+    }
+    if let Some(ns) = dns.nameserver.first() {
+        if let Some(resp) = upstream_dns(req, &Some(ns.clone())).await {
+            return Some(resp);
+        }
+    }
+    Some(dns_answer(req, qend, None))
+}
+
+async fn dns_udp(addr: SocketAddr, st: Arc<State>) {
+    let sock = Arc::new(match UdpSocket::bind(addr).await {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("[dns] udp bind {addr}: {e}");
+            return;
+        }
+    });
+    let mut buf = vec![0u8; 2048];
+    loop {
+        let (n, from) = match sock.recv_from(&mut buf).await {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let req = buf[..n].to_vec();
+        let st2 = st.clone();
+        let sock2 = sock.clone();
+        tokio::spawn(async move {
+            if let Some(resp) = dns_handle(&req, &st2).await {
+                let _ = sock2.send_to(&resp, from).await;
+            }
+        });
+    }
+}
+
+async fn dns_tcp(addr: SocketAddr, st: Arc<State>) {
+    let l = match TcpListener::bind(addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[dns] tcp bind {addr}: {e}");
+            return;
+        }
+    };
+    loop {
+        let (mut s, _) = match l.accept().await {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let st = st.clone();
+        tokio::spawn(async move {
+            let mut l2 = [0u8; 2];
+            if s.read_exact(&mut l2).await.is_err() {
+                return;
+            }
+            let n = u16::from_be_bytes(l2) as usize;
+            if n == 0 || n > 4096 {
+                return;
+            }
+            let mut req = vec![0u8; n];
+            if s.read_exact(&mut req).await.is_err() {
+                return;
+            }
+            if let Some(resp) = dns_handle(&req, &st).await {
+                if resp.len() <= 65535 {
+                    let len = (resp.len() as u16).to_be_bytes();
+                    let _ = s.write_all(&len).await;
+                    let _ = s.write_all(&resp).await;
+                }
+            }
+        });
+    }
+}
+
+fn auth_ok(req: &str, secret: &Option<String>) -> bool {
+    match secret.as_deref() {
+        None | Some("") => true,
+        Some(sec) => req.to_ascii_lowercase().contains(&format!("authorization: bearer {}", sec.to_ascii_lowercase())),
+    }
+}
+
+fn http_json(status: &str, body: &str) -> String {
+    format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+}
+
+async fn api_handle(mut s: TcpStream, st: Arc<State>) {
+    let mut buf = vec![0u8; 65536];
+    let n = match tokio::time::timeout(std::time::Duration::from_secs(5), s.read(&mut buf)).await {
+        Ok(Ok(n)) => n,
+        _ => return,
+    };
+    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+    let mut lines = head.split("\r\n");
+    let first = lines.next().unwrap_or("");
+    let parts: Vec<&str> = first.split_whitespace().collect();
+    if parts.len() < 2 {
+        return;
+    }
+    let (method, path) = (parts[0], parts[1]);
+    if !auth_ok(&head, &st.cfg.secret) {
+        let _ = s.write_all(http_json("401 Unauthorized", "{\"message\":\"Unauthorized\"}").as_bytes()).await;
+        return;
+    }
+    let resp = match (method, path) {
+        ("GET", "/version") => http_json("200 OK", &serde_json::json!({"version": VERSION, "meta": true}).to_string()),
+        ("GET", "/configs") => {
+            let c = &st.cfg;
+            http_json(
+                "200 OK",
+                &serde_json::json!({
+                    "port": c.mixed_port.unwrap_or(0),
+                    "mixed-port": c.mixed_port.unwrap_or(0),
+                    "mode": c.mode.clone().unwrap_or_else(|| "rule".to_string()),
+                    "log-level": "warning",
+                    "allow-lan": false
+                })
+                .to_string(),
+            )
+        }
+        ("GET", "/proxies") => {
+            let mut proxies = serde_json::Map::new();
+            proxies.insert("DIRECT".into(), serde_json::json!({"name":"DIRECT","type":"Direct","udp":true}));
+            proxies.insert("REJECT".into(), serde_json::json!({"name":"REJECT","type":"Reject","udp":false}));
+            for p in &st.cfg.proxies {
+                proxies.insert(
+                    p.name.clone(),
+                    serde_json::json!({"name": p.name, "type": p.ptype, "udp": false}),
+                );
+            }
+            let sel = st.selected.lock().await.clone();
+            for g in &st.cfg.proxy_groups {
+                let now = sel.get(&g.name).cloned().unwrap_or_else(|| g.proxies.first().cloned().unwrap_or_default());
+                proxies.insert(
+                    g.name.clone(),
+                    serde_json::json!({"name": g.name, "type": g.gtype, "now": now, "all": g.proxies, "udp": false}),
+                );
+            }
+            http_json("200 OK", &serde_json::json!({"proxies": proxies}).to_string())
+        }
+        ("GET", "/rules") => {
+            let arr: Vec<serde_json::Value> = st
+                .rules
+                .iter()
+                .enumerate()
+                .map(|(i, r)| serde_json::json!({"type": "Rule", "payload": format!("{},{},{}", r.kind, r.value, r.policy), "proxy": r.policy, "index": i}))
+                .collect();
+            http_json("200 OK", &serde_json::json!({"rules": arr}).to_string())
+        }
+        ("GET", "/connections") => http_json("200 OK", "{\"downloadTotal\":0,\"uploadTotal\":0,\"connections\":[]}"),
+        ("GET", "/memory") => http_json("200 OK", "{\"inuse\":0,\"oslimit\":0}"),
+        ("PUT", p) if p.starts_with("/proxies/") => {
+            let name = p.trim_start_matches("/proxies/").replace("%20", " ");
+            let body = head.split("\r\n\r\n").nth(1).unwrap_or("");
+            let chosen = serde_json::from_str::<serde_json::Value>(body)
+                .ok()
+                .and_then(|v| v.get("name").and_then(|x| x.as_str()).map(|x| x.to_string()));
+            match chosen {
+                Some(ch) if st.cfg.proxy_groups.iter().any(|g| g.name == name) => {
+                    st.selected.lock().await.insert(name.clone(), ch);
+                    let _ = s.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    return;
+                }
+                _ => http_json("400 Bad Request", "{\"message\":\"bad proxy name\"}"),
+            }
+        }
+        _ => http_json("404 Not Found", "{\"message\":\"not found\"}"),
+    };
+    let _ = s.write_all(resp.as_bytes()).await;
+}
+
+async fn serve_tcp(addr: SocketAddr, st: Arc<State>, kind: &'static str) {
+    let l = match TcpListener::bind(addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[{kind}] bind {addr}: {e}");
+            return;
+        }
+    };
+    loop {
+        let (s, _) = match l.accept().await {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let st = st.clone();
+        match kind {
+            "socks" => {
+                tokio::spawn(handle_socks(s, st));
+            }
+            #[cfg(target_os = "linux")]
+            "redir" => {
+                tokio::spawn(handle_redir(s, st));
+            }
+            "api" => {
+                tokio::spawn(api_handle(s, st));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_listen(s: &str, default: &str) -> SocketAddr {
+    let t = if s.is_empty() { default } else { s };
+    if let Ok(a) = t.parse::<SocketAddr>() {
+        return a;
+    }
+    if let Some((h, p)) = t.rsplit_once(':') {
+        if let Ok(port) = p.parse::<u16>() {
+            let ip = if h.is_empty() || h == "0.0.0.0" { "0.0.0.0".to_string() } else { h.to_string() };
+            if let Ok(a) = format!("{ip}:{port}").parse::<SocketAddr>() {
+                return a;
+            }
+        }
+    }
+    default.parse().unwrap()
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let mut dir = PathBuf::from(".");
+    let mut file: Option<PathBuf> = None;
+    let mut test_only = false;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-v" | "--version" => {
+                println!("mifi-core-rs {VERSION}");
+                return Ok(());
+            }
+            "-t" => test_only = true,
+            "-d" => {
+                i += 1;
+                if i < args.len() {
+                    dir = PathBuf::from(&args[i]);
+                }
+            }
+            "-f" => {
+                i += 1;
+                if i < args.len() {
+                    file = Some(PathBuf::from(&args[i]));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let cfg_path = file.unwrap_or_else(|| dir.join("config.yaml"));
+    let cfg = rules::load_config(&cfg_path).with_context(|| format!("load {}", cfg_path.display()))?;
+    let sets = rules::load_sets(&cfg, &dir);
+    let parsed_rules = rules::parse_rules(&cfg);
+    eprintln!(
+        "[config] proxies={} groups={} rules={} providers={} (mrs providers are skipped in v0.1)",
+        cfg.proxies.len(),
+        cfg.proxy_groups.len(),
+        parsed_rules.len(),
+        sets.len()
+    );
+    if test_only {
+        println!("configuration file {} test is successful (mifi-core-rs {VERSION})", cfg_path.display());
+        return Ok(());
+    }
+    let fake_range = cfg
+        .dns
+        .as_ref()
+        .and_then(|d| d.fake_ip_range.clone())
+        .unwrap_or_else(|| "198.18.0.1/16".to_string());
+    let st = Arc::new(State {
+        cfg,
+        dir,
+        selected: Mutex::new(HashMap::new()),
+        fake: Mutex::new(FakeIp::new(&fake_range)),
+        rules: parsed_rules,
+        sets,
+    });
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    rt.block_on(async move {
+        let mixed = st.cfg.mixed_port.unwrap_or(0);
+        if mixed != 0 {
+            let a = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), mixed);
+            let st2 = st.clone();
+            tokio::spawn(async move { serve_tcp(a, st2, "socks").await });
+        }
+        if let Some(rp) = st.cfg.redir_port {
+            if rp != 0 {
+                #[cfg(target_os = "linux")]
+                {
+                    let a = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), rp);
+                    let st2 = st.clone();
+                    tokio::spawn(async move { serve_tcp(a, st2, "redir").await });
+                }
+            }
+        }
+        if let Some(ec) = st.cfg.external_controller.clone() {
+            if !ec.is_empty() {
+                let a = parse_listen(&ec, "0.0.0.0:9090");
+                let st2 = st.clone();
+                tokio::spawn(async move { serve_tcp(a, st2, "api").await });
+            }
+        }
+        if let Some(d) = st.cfg.dns.clone() {
+            let enabled = d.enable.unwrap_or(false) && d.enhanced_mode.as_deref() == Some("fake-ip");
+            if enabled {
+                let a = parse_listen(d.listen.as_deref().unwrap_or("0.0.0.0:1053"), "0.0.0.0:1053");
+                let st2 = st.clone();
+                tokio::spawn(async move { dns_udp(a, st2).await });
+                let st3 = st.clone();
+                tokio::spawn(async move { dns_tcp(a, st3).await });
+            }
+        }
+        eprintln!("[mifi-core-rs {VERSION}] sched started (vless/reality 待实现)");
+        let _ = tokio::signal::ctrl_c().await;
+    });
+    Ok(())
+}
