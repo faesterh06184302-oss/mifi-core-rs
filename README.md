@@ -4,7 +4,7 @@ A device-tailored **Rust rewrite** of the proxy core used on the mifi 随身 WiF
 (MDM9607, armv7, 64 MB RAM, 18.7 MB `/data`): a small, mihomo-config-compatible
 subset. Replaces the 23 MB Go `mihomo` binary with a static Rust binary.
 
-> Status: **v0.2.4**. Implemented:
+> Status: **v0.2.5**. Implemented:
 > - config subset (mihomo YAML: mixed-port / redir-port / external-controller / secret /
 >   dns / proxies / proxy-groups / rules / rule-providers)
 > - rule engine: DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / DOMAIN-WILDCARD / IP-CIDR /
@@ -92,6 +92,9 @@ sets, TLS 1.3 key schedule (RFC 5869 / RFC 8448 vectors), REALITY session-id AEA
 trip, certificate DER parsing, VLESS header and Vision framing (incl. CMD_DIRECT switch).
 
 ## Changelog
+- **v0.2.5** — cap kernel TCP socket buffers (`SO_RCVBUF` 512 KB from the node, 128 KB uplink,
+  256 KB for DIRECT, 512 KB to LAN clients) so bursts cannot balloon skb memory until the
+  kernel OOM-kills the proxy on the 64 MB device; throughput unchanged (~1.5 MB/s/stream).
 - **v0.2.4** — lower steady-state memory under real traffic: shared `Arc<str>` fake-ip
   domain strings with per-entry eviction (cap 2048 instead of clear-all at 4096),
   reuse per-connection buffers instead of allocating per write/TLS record (Vision

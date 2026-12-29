@@ -81,7 +81,7 @@ fn heap_report(tag: &str) {
     }
 }
 
-const VERSION: &str = "v0.2.4-mifi-rs";
+const VERSION: &str = "v0.2.5-mifi-rs";
 
 /// Any bidirectional byte stream we can splice (TcpStream, TLS, Vision...).
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -191,6 +191,35 @@ async fn resolve_policy(st: &Arc<State>, policy: &str) -> String {
     name
 }
 
+/// Cap kernel socket buffers. On this 64 MB box the default TCP buffer
+/// autotuning lets a handful of downloads balloon skb memory until the kernel
+/// OOM killer shoots the proxy. SO_*BUF values are doubled by the kernel, so
+/// 64 KB here means a fixed 128 KB buffer per direction (still ~0.5-1 MB/s
+/// per stream, but memory stays bounded no matter how fast the peer sends).
+fn tune_socket(s: &TcpStream, rcv: i32, snd: i32) {
+    use std::os::unix::io::AsRawFd;
+    let fd = s.as_raw_fd();
+    unsafe {
+        let v = rcv as libc::c_int;
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            &v as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        let v = snd as libc::c_int;
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            &v as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+    let _ = s.set_nodelay(true);
+}
+
 async fn dial_direct(host: Option<&str>, ip: Option<Ipv4Addr>, port: u16) -> Result<TcpStream> {
     let addr = if let Some(ip) = ip {
         SocketAddr::new(IpAddr::V4(ip), port)
@@ -200,11 +229,14 @@ async fn dial_direct(host: Option<&str>, ip: Option<Ipv4Addr>, port: u16) -> Res
     } else {
         return Err(anyhow!("no target"));
     };
-    TcpStream::connect(addr).await.context("direct connect")
+    let s = TcpStream::connect(addr).await.context("direct connect")?;
+    tune_socket(&s, 262144, 131072);
+    Ok(s)
 }
 
 async fn dial_socks5(proxy_host: &str, proxy_port: u16, host: Option<&str>, ip: Option<Ipv4Addr>, port: u16) -> Result<TcpStream> {
     let mut s = TcpStream::connect((proxy_host, proxy_port)).await.context("socks5 connect")?;
+    tune_socket(&s, 524288, 131072);
     s.write_all(&[5, 1, 0]).await?;
     let mut r = [0u8; 2];
     s.read_exact(&mut r).await?;
@@ -486,7 +518,7 @@ async fn dial_vless(st: &Arc<State>, vp: &VlessParams, name: &str, target_host: 
         }
         Err(_) => TcpStream::connect(saddr).await.with_context(|| format!("connect '{name}' {}:{}", vp.server, vp.port))?,
     };
-    let _ = tcp.set_nodelay(true);
+    tune_socket(&tcp, 524288, 131072);
     let tls = tls13::reality_connect(tcp, &vp.reality).await.with_context(|| format!("REALITY handshake to '{name}'"))?;
     let flag = tls.splice_flag();
     let wflag = tls.write_raw_flag();
@@ -555,6 +587,7 @@ async fn read_target(s: &mut TcpStream, atyp: u8) -> Result<(Option<String>, Opt
 }
 
 async fn handle_socks(mut s: TcpStream, st: Arc<State>) {
+    tune_socket(&s, 131072, 524288);
     let mut g = [0u8; 2];
     if s.read_exact(&mut g).await.is_err() || g[0] != 5 {
         return;
@@ -627,6 +660,7 @@ fn original_dst(s: &TcpStream) -> Result<SocketAddr> {
 
 #[cfg(target_os = "linux")]
 async fn handle_redir(s: TcpStream, st: Arc<State>) {
+    tune_socket(&s, 131072, 524288);
     let dst = match original_dst(&s) {
         Ok(d) => d,
         Err(e) => {
