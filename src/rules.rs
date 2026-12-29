@@ -30,6 +30,26 @@ impl RuleSet {
     pub fn domain_count(&self) -> usize {
         self.domains.len() + self.suffixes.len() + self.subonly.len() + self.wildcards.len() + self.keywords.len()
     }
+
+    /// Approximate heap bytes owned by this set (strings + vec buffers + mrs structures).
+    pub fn memory_bytes(&self) -> usize {
+        fn sv(v: &Vec<String>) -> usize {
+            v.iter().map(|x| x.len()).sum::<usize>() + v.capacity() * std::mem::size_of::<String>()
+        }
+        let mut n = sv(&self.domains) + sv(&self.suffixes) + sv(&self.subonly) + sv(&self.wildcards) + sv(&self.keywords);
+        n += self.cidrs.capacity() * std::mem::size_of::<(u32, u8)>();
+        if let Some(d) = &self.mrs_domain {
+            let (l, b, s2) = d.parts_bytes();
+            if std::env::var_os("MIFI_MEMSTATS").is_some() {
+                eprintln!("[memstats]   domain parts: leaves={l} bitmap={b} labels={s2}");
+            }
+            n += d.memory_bytes();
+        }
+        if let Some(c) = &self.mrs_cidr {
+            n += c.memory_bytes();
+        }
+        n
+    }
 }
 
 fn is_cidr_entry(e: &str) -> bool {
@@ -140,14 +160,7 @@ pub fn load_provider(dir: &Path, name: &str, p: &Provider) -> RuleSet {
     let path = dir.join(&p.path);
     let is_mrs = p.format.eq_ignore_ascii_case("mrs") || p.path.to_ascii_lowercase().ends_with(".mrs");
     if is_mrs {
-        let raw = match fs::read(&path) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("[rules] provider {name}: cant read {}: {e}", path.display());
-                return set;
-            }
-        };
-        match mrs::decode(&raw) {
+        match mrs::decode_file(&path) {
             Ok(mrs::MrsSet::Domain(ds)) => {
                 if p.behavior != "domain" && p.behavior != "classical" {
                     eprintln!("[rules] provider {name}: mrs behavior domain but config says {}", p.behavior);

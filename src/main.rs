@@ -19,7 +19,69 @@ use tokio::sync::Mutex;
 
 use config::Config;
 
-const VERSION: &str = "v0.2.1-mifi-rs";
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrd};
+
+/// Thin counting allocator: lets `MIFI_MEMSTATS=1` report live/peak heap bytes
+/// (independent of libc allocator behaviour). Two relaxed atomics per alloc.
+struct CountingAlloc;
+static HEAP_CUR: AtomicUsize = AtomicUsize::new(0);
+static HEAP_PEAK: AtomicUsize = AtomicUsize::new(0);
+
+fn heap_add(n: usize) {
+    let cur = HEAP_CUR.fetch_add(n, AtomicOrd::Relaxed) + n;
+    HEAP_PEAK.fetch_max(cur, AtomicOrd::Relaxed);
+}
+fn heap_sub(n: usize) {
+    HEAP_CUR.fetch_sub(n, AtomicOrd::Relaxed);
+}
+
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        let p = System.alloc(l);
+        if !p.is_null() {
+            heap_add(l.size());
+        }
+        p
+    }
+    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+        let p = System.alloc_zeroed(l);
+        if !p.is_null() {
+            heap_add(l.size());
+        }
+        p
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        System.dealloc(p, l);
+        heap_sub(l.size());
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
+        let q = System.realloc(p, l, new);
+        if !q.is_null() {
+            if new >= l.size() {
+                heap_add(new - l.size());
+            } else {
+                heap_sub(l.size() - new);
+            }
+        }
+        q
+    }
+}
+
+#[global_allocator]
+static GLOBAL_ALLOC: CountingAlloc = CountingAlloc;
+
+fn heap_report(tag: &str) {
+    if std::env::var_os("MIFI_MEMSTATS").is_some() {
+        eprintln!(
+            "[memstats] heap {tag}: live={} kB peak={} kB",
+            HEAP_CUR.load(AtomicOrd::Relaxed) / 1024,
+            HEAP_PEAK.load(AtomicOrd::Relaxed) / 1024
+        );
+    }
+}
+
+const VERSION: &str = "v0.2.2-mifi-rs";
 
 /// Any bidirectional byte stream we can splice (TcpStream, TLS, Vision...).
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -42,10 +104,18 @@ impl FakeIp {
         let end = (base & mask) | (!mask);
         FakeIp { start, end, next: start, by_ip: HashMap::new(), by_domain: HashMap::new() }
     }
+    /// Cap on remembered fake-ip mappings. The pool can theoretically hold
+    /// 64k+ addresses; long-running devices resolve many unique domains, so
+    /// bound the two maps (clear on overflow) to keep RSS flat.
+    const MAX_ENTRIES: usize = 4096;
     fn alloc(&mut self, domain: &str) -> Ipv4Addr {
         let key = domain.to_ascii_lowercase();
         if let Some(ip) = self.by_domain.get(&key) {
             return *ip;
+        }
+        if self.by_domain.len() >= Self::MAX_ENTRIES {
+            self.by_ip.clear();
+            self.by_domain.clear();
         }
         let ip = Ipv4Addr::from(self.next);
         self.next = if self.next >= self.end { self.start } else { self.next + 1 };
@@ -66,6 +136,9 @@ struct State {
     fake: Mutex<FakeIp>,
     rules: Vec<rules::Rule>,
     sets: HashMap<String, rules::RuleSet>,
+    /// VLESS/REALITY node parameters parsed once at startup (the raw YAML
+    /// `extra` maps are dropped afterwards to keep the RSS low on 64 MB).
+    vless: HashMap<String, VlessParams>,
 }
 
 fn is_fake_filtered(d: &str, pats: &[String]) -> bool {
@@ -392,8 +465,7 @@ async fn resolve_server_ip(st: &Arc<State>, host: &str) -> Result<IpAddr> {
     Err(anyhow!("cannot resolve proxy server '{host}' (tried {} nameservers)", servers.len()))
 }
 
-async fn dial_vless(st: &Arc<State>, p: &config::Proxy, name: &str, target_host: Option<&str>, target_ip: Option<Ipv4Addr>, target_port: u16) -> Result<BoxStream> {
-    let vp = parse_vless(p).with_context(|| format!("proxy '{name}'"))?;
+async fn dial_vless(st: &Arc<State>, vp: &VlessParams, name: &str, target_host: Option<&str>, target_ip: Option<Ipv4Addr>, target_port: u16) -> Result<BoxStream> {
     let sip = resolve_server_ip(st, &vp.server).await.with_context(|| format!("resolve server for '{name}'"))?;
     let saddr = SocketAddr::new(sip, vp.port);
     let tcp = match std::env::var("MIFI_OUTBOUND_BIND") {
@@ -429,7 +501,8 @@ async fn dial_outbound(st: &Arc<State>, policy: &str, host: Option<&str>, ip: Op
                 return Ok(Some(Box::new(dial_socks5(&srv, prt, host, ip, port).await?) as BoxStream));
             }
             "vless" => {
-                return Ok(Some(dial_vless(st, p, &name, host, ip, port).await?));
+                let vp = st.vless.get(&name).ok_or_else(|| anyhow!("proxy '{name}' not parsed"))?;
+                return Ok(Some(dial_vless(st, vp, &name, host, ip, port).await?));
             }
             other => return Err(anyhow!("proxy '{name}': protocol {other} not implemented")),
         }
@@ -914,7 +987,19 @@ fn main() -> Result<()> {
     }
     let cfg_path = file.unwrap_or_else(|| dir.join("config.yaml"));
     let cfg = rules::load_config(&cfg_path).with_context(|| format!("load {}", cfg_path.display()))?;
+    heap_report("before sets");
     let (sets, providers_ok, providers_bad) = rules::load_sets(&cfg, &dir);
+    heap_report("after sets");
+    if std::env::var_os("MIFI_MEMSTATS").is_some() {
+        let mut total = 0usize;
+        let mut rows: Vec<(&String, usize)> = sets.iter().map(|(k, v)| (k, v.memory_bytes())).collect();
+        rows.sort_by(|a, b| b.1.cmp(&a.1));
+        for (k, b) in &rows {
+            eprintln!("[memstats] set {k}: {b} bytes");
+            total += *b;
+        }
+        eprintln!("[memstats] sets total: {total} bytes ({providers_ok} ok, {providers_bad} bad)");
+    }
     let parsed_rules = rules::parse_rules(&cfg);
     eprintln!(
         "[config] proxies={} groups={} rules={} providers={}",
@@ -924,12 +1009,12 @@ fn main() -> Result<()> {
         sets.len()
     );
     let mut vless_ok = 0usize;
+    let mut vless_params: HashMap<String, VlessParams> = HashMap::new();
     for p in &cfg.proxies {
         match p.ptype.as_str() {
             "vless" => {
-                if let Err(e) = parse_vless(p) {
-                    bail!("proxy '{}': {e:#}", p.name);
-                }
+                let vp = parse_vless(p).with_context(|| format!("proxy '{}'", p.name))?;
+                vless_params.insert(p.name.clone(), vp);
                 vless_ok += 1;
             }
             "socks5" => {}
@@ -944,6 +1029,22 @@ fn main() -> Result<()> {
         println!("configuration file {} test is successful (mifi-core-rs {VERSION})", cfg_path.display());
         return Ok(());
     }
+    // Runtime memory trimming: everything that is only needed at startup
+    // (raw rule strings, provider definitions, YAML `extra` value trees of
+    // proxies/groups) is dropped before the long-lived State is built.
+    let mut cfg = cfg;
+    cfg.rules.clear();
+    cfg.rules.shrink_to_fit();
+    cfg.rule_providers.clear();
+    cfg.rule_providers.shrink_to_fit();
+    for p in &mut cfg.proxies {
+        p.extra.clear();
+        p.extra.shrink_to_fit();
+    }
+    for g in &mut cfg.proxy_groups {
+        g.extra.clear();
+        g.extra.shrink_to_fit();
+    }
     let fake_range = cfg
         .dns
         .as_ref()
@@ -956,8 +1057,12 @@ fn main() -> Result<()> {
         fake: Mutex::new(FakeIp::new(&fake_range)),
         rules: parsed_rules,
         sets,
+        vless: vless_params,
     });
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    // The device is single-core: one thread is enough and saves a worker
+    // thread (stack + runtime parker) on a 64 MB box.
+    heap_report("after trim");
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     rt.block_on(async move {
         let mixed = st.cfg.mixed_port.unwrap_or(0);
         if mixed != 0 {
@@ -993,6 +1098,7 @@ fn main() -> Result<()> {
             }
         }
         eprintln!("[mifi-core-rs {VERSION}] started");
+        heap_report("started");
         let _ = tokio::signal::ctrl_c().await;
     });
     Ok(())

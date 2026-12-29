@@ -4,7 +4,7 @@ A device-tailored **Rust rewrite** of the proxy core used on the mifi 随身 WiF
 (MDM9607, armv7, 64 MB RAM, 18.7 MB `/data`): a small, mihomo-config-compatible
 subset. Replaces the 23 MB Go `mihomo` binary with a static Rust binary.
 
-> Status: **v0.2.1**. Implemented:
+> Status: **v0.2.2**. Implemented:
 > - config subset (mihomo YAML: mixed-port / redir-port / external-controller / secret /
 >   dns / proxies / proxy-groups / rules / rule-providers)
 > - rule engine: DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / DOMAIN-WILDCARD / IP-CIDR /
@@ -92,6 +92,15 @@ sets, TLS 1.3 key schedule (RFC 5869 / RFC 8448 vectors), REALITY session-id AEA
 trip, certificate DER parsing, VLESS header and Vision framing (incl. CMD_DIRECT switch).
 
 ## Changelog
+- **v0.2.2** — memory reductions for the 64 MB device (same config, measured with
+  `MIFI_MEMSTATS=1`): 6-bit packed domain-trie labels (cn set labels 652 KB -> 489 KB,
+  all rule sets 997 KB -> 825 KB), mrs decode streams zstd straight from the file and
+  pre-sizes the output buffer, runtime is a single-thread tokio current-thread runtime,
+  VLESS/REALITY node params are parsed once and the YAML `extra` trees + raw rules +
+  provider definitions are dropped after startup, `DomainSet::has` uses a stack buffer
+  instead of per-query Vec allocations, and fake-ip mappings are capped at 4096
+  entries. Steady heap 1062 -> 896 KB, startup heap peak 3535 -> 2888 KB. Also adds a
+  counting allocator + `MIFI_MEMSTATS=1` heap report.
 - **v0.2.1** — fix XTLS Vision downlink splice race: the outer-TLS raw-read switch
   (`splice_flag`) is now deferred until the whole `CMD_DIRECT` frame (content + padding)
   has been parsed. Previously it was flipped while the frame header was seen, so a frame

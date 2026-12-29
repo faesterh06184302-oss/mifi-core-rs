@@ -18,7 +18,87 @@ use std::io::Read;
 pub struct DomainSet {
     leaves: Vec<u64>,
     label_bitmap: Vec<u64>,
-    labels: Vec<u8>,
+    labels: PackedLabels,
+}
+
+/// Domain-trie labels. `.mrs` stores one ASCII byte per trie node (652 KB for
+/// the cn set, 39 distinct characters). When the alphabet fits in 6 bits
+/// (always true for real sets: lowercase, digits, '-', '_', '.', '+', '*'),
+/// pack 6 bits per label -> 25 % smaller; anything wider falls back to raw.
+#[derive(Debug)]
+struct PackedLabels {
+    data: Vec<u8>,
+    sym: [u8; 64],
+    packed: bool,
+    len: usize,
+}
+
+impl PackedLabels {
+    fn new(raw: &[u8]) -> Self {
+        let mut present = [false; 256];
+        for &b in raw {
+            present[b as usize] = true;
+        }
+        let mut sym = [0u8; 64];
+        let mut n = 0usize;
+        let mut unique = 0usize;
+        for (c, &p) in present.iter().enumerate() {
+            if p {
+                unique += 1;
+                if n < 64 {
+                    sym[n] = c as u8;
+                    n += 1;
+                }
+            }
+        }
+        if unique <= 64 {
+            let mut code_of = [0u8; 256];
+            for (i, c) in sym[..n].iter().enumerate() {
+                code_of[*c as usize] = i as u8;
+            }
+            let mut out = Vec::with_capacity((raw.len() * 6 + 7) / 8);
+            let mut acc: u32 = 0;
+            let mut bits: u32 = 0;
+            for &b in raw {
+                acc |= (code_of[b as usize] as u32) << bits;
+                bits += 6;
+                while bits >= 8 {
+                    out.push((acc & 0xff) as u8);
+                    acc >>= 8;
+                    bits -= 8;
+                }
+            }
+            if bits > 0 {
+                out.push((acc & 0xff) as u8);
+            }
+            PackedLabels { data: out, sym, packed: true, len: raw.len() }
+        } else {
+            PackedLabels { data: raw.to_vec(), sym, packed: false, len: raw.len() }
+        }
+    }
+
+    #[inline]
+    fn get(&self, i: usize) -> u8 {
+        if self.packed {
+            let bit = i * 6;
+            let byte = bit >> 3;
+            let sh = bit & 7;
+            let lo = self.data[byte] as u16;
+            let hi = *self.data.get(byte + 1).unwrap_or(&0) as u16;
+            let code = (((lo | (hi << 8)) >> sh) & 0x3f) as usize;
+            self.sym[code]
+        } else {
+            self.data[i]
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn memory_bytes(&self) -> usize {
+        self.data.len()
+    }
 }
 
 #[derive(Debug)]
@@ -76,35 +156,51 @@ impl DomainSet {
         if n == 0 {
             bail!("mrs: empty labels");
         }
-        let labels = d[*off..*off + n].to_vec();
+        let labels = PackedLabels::new(&d[*off..*off + n]);
         *off += n;
         Ok(DomainSet { leaves, label_bitmap, labels })
     }
 
     pub fn memory_bytes(&self) -> usize {
-        self.leaves.len() * 8 + self.label_bitmap.len() * 8 + self.labels.len()
+        self.leaves.len() * 8 + self.label_bitmap.len() * 8 + self.labels.memory_bytes()
+    }
+
+    pub fn parts_bytes(&self) -> (usize, usize, usize) {
+        (self.leaves.len() * 8, self.label_bitmap.len() * 8, self.labels.memory_bytes())
+    }
+
+    pub fn labels_packed(&self) -> bool {
+        self.labels.packed
+    }
+
+    pub fn labels_len(&self) -> usize {
+        self.labels.len()
     }
 
     /// Port of mihomo's `DomainSet.Has`. The internal keys are reversed domain
     /// strings where `+` marks a "this domain and all subdomains" suffix,
     /// `*` matches exactly one label, and `.` is a label separator.
     pub fn has(&self, domain: &str) -> bool {
-        let rev: Vec<u8> = domain
-            .bytes()
-            .rev()
-            .map(|c| if c.is_ascii_uppercase() { c + 32 } else { c })
-            .collect();
-        if rev.is_empty() {
+        // Domains are at most 253 bytes; keep both the reversed key and the
+        // wildcard stack on the caller's stack (no per-query heap allocs).
+        let db = domain.as_bytes();
+        if db.is_empty() || db.len() > 253 {
             return false;
         }
-        let n = rev.len();
+        let mut rev_buf = [0u8; 253];
+        let n = db.len();
+        for (k, c) in db.iter().rev().enumerate() {
+            rev_buf[k] = if c.is_ascii_uppercase() { *c + 32 } else { *c };
+        }
+        let rev = &rev_buf[..n];
         let bitmap = &self.label_bitmap;
         let leaves = &self.leaves;
         let labels = &self.labels;
         let mut node_id: usize = 0;
         let mut bm_idx: usize = 0;
         let mut i: usize = 0;
-        let mut stack: Vec<(usize, usize)> = Vec::new(); // (bm_idx, key index) of '*' labels
+        let mut wstack = [(0usize, 0usize); 64];
+        let mut wsp: usize = 0; // wildcard stack depth: (bm_idx, key index)
         while i < n {
             'restart: loop {
                 let c = rev[i];
@@ -112,7 +208,9 @@ impl DomainSet {
                     if bit(bitmap, bm_idx) != 0 {
                         // No more labels under this node: try saved wildcards.
                         let mut advanced = false;
-                        while let Some((w_bm, w_idx)) = stack.pop() {
+                        while wsp > 0 {
+                            wsp -= 1;
+                            let (w_bm, w_idx) = wstack[wsp];
                             let next_node = count_zeros(bitmap, w_bm + 1);
                             let mut j = w_idx;
                             while j < n && rev[j] != b'.' {
@@ -126,7 +224,7 @@ impl DomainSet {
                             }
                             let mut nb = select_one(bitmap, next_node - 1) + 1;
                             while bit(bitmap, nb) == 0 {
-                                if labels[nb - next_node] == b'.' {
+                                if labels.get(nb - next_node) == b'.' {
                                     bm_idx = nb;
                                     node_id = next_node;
                                     i = j;
@@ -141,11 +239,15 @@ impl DomainSet {
                         }
                         return false;
                     }
-                    let lbl = labels[bm_idx - node_id];
+                    let lbl = labels.get(bm_idx - node_id);
                     if lbl == b'+' {
                         return true;
                     } else if lbl == b'*' {
-                        stack.push((bm_idx, i));
+                        if wsp >= wstack.len() {
+                            return false;
+                        }
+                        wstack[wsp] = (bm_idx, i);
+                        wsp += 1;
                     } else if lbl == c {
                         break;
                     }
@@ -157,7 +259,7 @@ impl DomainSet {
                     if bit(leaves, node_id) != 0 {
                         return true;
                     }
-                    if stack.is_empty() {
+                    if wsp == 0 {
                         return false;
                     }
                     bm_idx = select_one(bitmap, node_id);
@@ -267,6 +369,10 @@ impl CidrSet {
     pub fn len(&self) -> usize {
         self.ranges.len()
     }
+
+    pub fn memory_bytes(&self) -> usize {
+        self.ranges.len() * std::mem::size_of::<(u32, u32)>()
+    }
 }
 
 fn unmap_v4(a: &[u8; 16]) -> Option<u32> {
@@ -277,10 +383,24 @@ fn unmap_v4(a: &[u8; 16]) -> Option<u32> {
     }
 }
 
-/// Decode a complete `.mrs` file.
+/// Decode a complete `.mrs` buffer.
 pub fn decode(buf: &[u8]) -> Result<MrsSet> {
-    let mut dec = ruzstd::StreamingDecoder::new(buf).map_err(|e| anyhow!("mrs zstd: {e}"))?;
-    let mut d = Vec::with_capacity(buf.len().saturating_mul(2));
+    decode_stream(buf, buf.len().saturating_mul(2).max(64 * 1024))
+}
+
+/// Decode a `.mrs` file, streaming the zstd input straight from disk so the
+/// compressed bytes are never held in memory next to the decompressed copy.
+pub fn decode_file(path: &std::path::Path) -> Result<MrsSet> {
+    let f = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let hint = f.metadata().map(|m| m.len() as usize).unwrap_or(0);
+    decode_stream(std::io::BufReader::new(f), hint.saturating_mul(2).max(64 * 1024))
+}
+
+fn decode_stream<R: Read>(src: R, cap_hint: usize) -> Result<MrsSet> {
+    let mut dec = ruzstd::StreamingDecoder::new(src).map_err(|e| anyhow!("mrs zstd: {e}"))?;
+    // Real mrs sets expand ~1.7-2x; pre-size so read_to_end does not grow and
+    // copy the whole buffer (that doubled the startup peak RSS on the device).
+    let mut d = Vec::with_capacity(cap_hint.min(8 * 1024 * 1024));
     // Guard against absurd expansion (device has 64 MB RAM).
     let mut limited = (&mut dec).take(64 * 1024 * 1024);
     limited.read_to_end(&mut d).context("mrs zstd decompress")?;
@@ -320,6 +440,29 @@ mod tests {
         base64::engine::general_purpose::STANDARD
             .decode(clean)
             .unwrap_or_else(|e| panic!("decode {p}: {e}"))
+    }
+
+    #[test]
+    fn packed_labels_roundtrip() {
+        // <= 64 distinct symbols -> 6-bit packed, must round-trip exactly
+        let raw = b"abc..++xyz-019abc+*.z";
+        let p = PackedLabels::new(raw);
+        assert!(p.packed);
+        assert_eq!(p.len(), raw.len());
+        assert!(p.memory_bytes() < raw.len());
+        for (i, &b) in raw.iter().enumerate() {
+            assert_eq!(p.get(i), b, "label {i}");
+        }
+        // > 64 distinct symbols -> raw fallback
+        let mut wide = Vec::new();
+        for c in 0u8..=80u8 {
+            wide.push(c);
+        }
+        let w = PackedLabels::new(&wide);
+        assert!(!w.packed);
+        for (i, &b) in wide.iter().enumerate() {
+            assert_eq!(w.get(i), b);
+        }
     }
 
     #[test]
