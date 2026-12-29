@@ -1,0 +1,12 @@
+# mifi-core-rs minimal example (do NOT commit real node credentials)
+mixed-port: 7890
+redir-port: 0
+external-controller: 127.0.0.1:9090
+secret: ""
+mode: rule
+dns:
+  enable: false
+rules:
+  - DOMAIN-SUFFIX,example.com,DIRECT
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - MATCH,DIRECT

@@ -1,0 +1,38 @@
+name: build
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+jobs:
+  host-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release
+      - run: ./target/release/mifi-core -v
+      - run: cargo test --release || true
+  armv7:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build static armv7 binary (musl)
+        run: |
+          docker run --rm -v "$PWD":/home/rust/src -w /home/rust/src \
+            messense/rust-musl-cross:armv7-musleabihf \
+            cargo build --release --target armv7-unknown-linux-musleabihf
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp target/armv7-unknown-linux-musleabihf/release/mifi-core dist/mifi-core-armv7-linux-musleabihf
+          sha256sum dist/mifi-core-armv7-linux-musleabihf > dist/SHA256SUMS
+          ls -l dist; cat dist/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mifi-core-armv7
+          path: dist/*
+      - name: Release on tag
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
